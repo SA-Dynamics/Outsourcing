@@ -6,6 +6,7 @@
 #include <QDialog>
 #include <QPixmap>
 #include <QStringList>
+#include <QDateTime>
 #include "controlpanel.h"
 #include "rs485handle.h"
 #include "tcphandle.h"
@@ -106,6 +107,24 @@ private slots:
     // 固件版本应答(0x1A→"主.次.修订"): 空串 = 超时/旧固件不支持, 标签回到 "--"
     void OnFirmwareVersionResult(const QString &qstrVersion);
 
+    // ---- 脱机控制参数(2026-11-29 二十九次, 协议第 14/15 节) ----
+    // 主界面「配置数据」左边的两个键: 把主界面各控制按钮的参数整包存进下位机 Flash,
+    // 或把它读回来覆盖界面参数。整包 274 字节, 由 ControlPanel 编解码、
+    // ConnectiveHandle 拆成 6 个 52 字节的包逐包投递(见两处注释)。
+    void on_pbSaveControlParams_clicked();
+    void on_pbLoadControlParams_clicked();
+    // 保存结果: 1=下位机写 Flash 成功 / 0=下位机回失败 / -1=应答超时;
+    // iTotalPkts 共几包, iDonePkts 已完成几包 —— 失败时告诉用户卡在第几包
+    void OnOfflineSaveResult(const int &iResult, const int &iTotalPkts, const int &iDonePkts);
+    // 读取结果: 1=成功(qbtBlob 为 274 字节整包) / 0=下位机回失败 / -1=超时
+    void OnOfflineReadResult(const int &iResult, const QByteArray &qbtBlob);
+
+signals:
+    // 脱机控制参数事务的入口: 界面线程组好整包后发信号, 通信对象在自己的线程里
+    // 逐包组帧投递(直接调用它的方法是跨线程的, 必须走信号/队列)
+    void sigOfflineSaveStart(const QByteArray &qbtBlob);
+    void sigOfflineReadStart(void);
+
 private:
     Ui::ControlWidget *ui;
     ConnectiveHandle *m_ConnectiveHandler;
@@ -161,5 +180,24 @@ private:
     void ApplyConfiguration(const bool bSave);
     void SetConnectSlot(const bool bSet);
     void CloseConnection(void);
+
+    // ---- 脱机控制参数事务状态(2026-11-29 二十九次) ----
+    // 一次只允许一个事务在跑: 拆包传输是"逐包等应答"的串行过程, 两个事务交错
+    // 会把引擎里的索引状态搅乱, 所以两个键在事务期间一起置灰。
+    // pending 标志同时用来丢弃上一轮迟到的结果帧(与保存 IP 的做法一致)。
+    bool m_bOfflineSavePending = false;
+    bool m_bOfflineReadPending = false;
+    // 本次保存写进包里的时刻(成功弹窗直接用它, 不去再取一次"现在" ——
+    // 那可能与真正写进 Flash 的秒数差 1 秒, 用户核对时反而生疑)
+    QDateTime m_dtOfflineSaveTime;
+    // 事务期间两个键的最终使能 = 未在事务中(可用性由点击时的连接检查兜底,
+    // 与"保存IP"一致: 断连时给出明确提示, 而不是让用户对着灰键猜原因)
+    void UpdateOfflineButtons(void);
+    // 断连/退出时清理: 应答不会再来, 键必须放开, 否则重连后永远点不动
+    void ResetOfflineUiState(void);
+    // 取哪一份面板的参数: "配置数据"窗口开着时用户在编辑的是 m_pModeWidget,
+    // 只读写运行页那份会让窗口里的编辑值被悄悄丢掉
+    ControlPanel *OfflineParamPanel(void) const;
+    bool IsOfflineLinkReady(void) const;
 };
 #endif // CONTROLWIDGET_H

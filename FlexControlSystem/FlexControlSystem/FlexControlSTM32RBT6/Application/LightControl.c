@@ -286,7 +286,7 @@ void LightControlStop(const uint8_t u8Index)
 	// 丢掉排队中的开启指令, 否则关灯后紧接着又被点亮
 	RemoveLightInfo(u8Index);
 
-	// 应答 0x0E 无数据域, 关哪一路都是同一帧
+	// 应答 0x0E 带 1 字节索引(0 = 全部, 1~4 = A~D), 上位机靠它只解锁对应那一路
 	CbLightOffFinish(u8Index);
 }
 

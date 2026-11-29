@@ -69,6 +69,26 @@ namespace GeneralProtocolItems
     // 应答数据域长度: 主/次/修订 各 1 字节
     constexpr int iFW_VERSION_DATA_LEN = 3;
 
+    // 脱机控制参数(2026-11-29 二十九次, 协议第 14/15 节):
+    //   保存 0x51: 数据域 = 包索引 1B + 载荷(<=52B), 应答 0x52 = 1B(0=成功 1=失败)
+    //   读取 0x53: 数据域 = 包索引 1B,               应答 0x54 = 1B 结果 [+1B 索引 + 载荷]
+    // 整包 274 字节(格式见 ControlPanel::ExportControlParamsBlob), 按 52 字节切成 6 包 --
+    // 为什么要拆: 下位机单帧发送缓冲只有 64 字节, 一帧装不下整包
+    constexpr uint8_t u8SW_OFFLINE_SAVE_CMD = 0x51;
+    constexpr uint8_t u8FW_OFFLINE_SAVE_RESPOND = 0x52;
+    constexpr uint8_t u8SW_OFFLINE_READ_CMD = 0x53;
+    constexpr uint8_t u8FW_OFFLINE_READ_RESPOND = 0x54;
+    // 0x52 应答: 0=保存成功, 1=保存失败(与保存IP 的 1=成功相反)
+    constexpr uint8_t u8OFFLINE_SAVE_OK = 0x00;
+    // 0x54 应答: 0=读取成功, 非 0=读取失败(失败时不带索引和载荷)
+    constexpr uint8_t u8OFFLINE_READ_OK = 0x00;
+    // 每包载荷字节数。必须与固件 OfflineControlParameters.h 的
+    // OFFLINE_PARAMS_PKT_PAYLOAD 一致: 52 能让 0x54 整帧(62B)留在固件
+    // 64 字节的发送缓冲之内
+    constexpr int iOFFLINE_PKT_PAYLOAD = 52;
+    // 整包长度 = 12 字节头 + 260 字节参数体 + 2 字节校验
+    constexpr int iOFFLINE_TOTAL_LEN = 274;
+
     // 光源索引
     constexpr uint8_t u8SW_LIGHT_INDEX_A = 0x01;
     constexpr uint8_t u8SW_LIGHT_INDEX_B = 0x02;
@@ -120,8 +140,8 @@ public:
 
     void LightOffProtocol(const uint8_t u8Index, QByteArray &qbtCmd, QByteArray &qbtRespond) override;
 
-    // 光源关闭完成期望帧(0x0E + 1 字节索引): 保持时间到时下位机自发该帧,
-    // 引擎用它生成期望帧做队列匹配
+    // 光源关闭完成帧(0x0E + 1 字节索引): 既是 0x0D 的应答, 也是保持时间到时下位机
+    // 自发熄灭的通知; 索引 0 = 全部, 1~4 = A~D。引擎用它生成期望帧做队列匹配
     void LightOffFinishExpect(const uint8_t u8Index, QByteArray &qbtRespond);
 
     void SaveIpProtocol(const QByteArray &qbtIp, QByteArray &qbtCmd) override;
@@ -139,6 +159,12 @@ public:
     // 获取固件版本: 应答 3 字节随固件变化, 无法预构造期望帧,
     // 由引擎按命令码 0x1A 单独匹配(与获取电压/获取固件参数同构)
     void GetFirmwareVersionProtocol(QByteArray &qbtCmd) override;
+
+    // 脱机控制参数: 保存包/读取包。应答(0x52 1 字节 / 0x54 变长)无法预构造
+    // 期望帧, 一律由引擎按命令码匹配, 与获取电压/固件参数同构
+    void OfflineSavePacketProtocol(const quint8 u8Index, const QByteArray &qbtChunk,
+                                   QByteArray &qbtCmd) override;
+    void OfflineReadPacketProtocol(const quint8 u8Index, QByteArray &qbtCmd) override;
 
     // 12 个 float <-> 48 字节大端裸数据(协议 0x16/0x17 的数据域主体)。
     // 单独抽出来: 引擎解析应答和界面填 spinbox 都复用这一对函数,

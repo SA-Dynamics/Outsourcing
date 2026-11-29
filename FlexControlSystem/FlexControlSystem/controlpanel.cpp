@@ -18,6 +18,8 @@
 #include <QSpinBox>
 #include <QIcon>
 #include <QIntValidator>
+#include <QTime>
+#include <cstring>
 #include <QLineEdit>
 #include <QPainter>
 #include <QPixmap>
@@ -2070,6 +2072,576 @@ void ControlPanel::on_vsHModify_valueChanged(int value)
 void ControlPanel::on_hsVModify_valueChanged(int value)
 {
     Q_UNUSED(value);
+}
+
+
+// ============================ 脱机控制参数整包 ============================
+//
+// 为什么整包格式定义在界面层而不是协议层:
+//   下位机只负责"整包进去、整包出来", 它不解释参数含义(见固件
+//   OfflineControlParameters.h 的注释)。哪个字节是电压、哪个是亮度由这里决定,
+//   所以字段布局、校验、时间戳都放在这一处; 两端只共享"整包 274 字节"和
+//   "每包 52 字节"这两个协议级常量。
+//
+// 整包 274 字节:
+//   [0..1]    'O' 'C'                魔数(擦除态 0xFF / 别人的数据都能识别出来)
+//   [2]       版本 0x01              改布局必须 +1, 同时改固件的同名宏
+//   [3..4]    整包长度 274(大端)
+//   [5..11]   保存时刻: 年(2B 大端) 月 日 时 分 秒
+//             —— 下位机没有 RTC, 时间是上位机点"保存控制参数"的瞬间填进来的,
+//                读回时再显示给用户, 用来确认"板子里存的是哪一次的参数"
+//   [12..271] 参数体 260 字节
+//   [272..273] 校验(大端) = 前面所有字节累加和 & 0xFFFF
+//
+// 参数体 260 字节(全部大端), 顺序与固件 OfflineControlParameters.c 的默认值一一对应:
+//   [0..134]   9 组运动 x 15B: f32 电压, f32 频率, f32 时间, i16 角度, u8 保持
+//              顺序固定为 上/下/左/右/聚拢/水平居中/垂直居中/分散/翻面
+//   [135..149] 料仓 15B(同上, 角度字段恒 0, 只为与运动组对齐)
+//   [150..165] 光源 A~D 各 4B: u8 亮度, u16 时间(秒), u8 保持
+//   [166..177] 聚拢序列 12B: f32 水平段时长, f32 垂直段时长, f32 段间间隔
+//   [178..179] 位置修正 2B: i8 水平, i8 垂直
+//   [180..219] 组合运动 G1 的 8 步 x 5B: i8 动作类型, f32 运行时间
+//   [220..259] 组合运动 G2 的 8 步 x 5B
+namespace
+{
+constexpr int kOfflineTotalLen    = 274;
+constexpr int kOfflineHeadLen     = 12;
+constexpr int kOfflineCheckPos    = kOfflineTotalLen - 2;
+constexpr uint8_t kOfflineMagic0  = 0x4Fu;     // 'O'
+constexpr uint8_t kOfflineMagic1  = 0x43u;     // 'C'
+constexpr uint8_t kOfflineVersion = 0x01u;
+
+constexpr int kOffBodyMotion = 0;      // 9 x 15
+constexpr int kOffBodyBin    = 135;    // 1 x 15
+constexpr int kOffBodyLight  = 150;    // 4 x 4
+constexpr int kOffBodyGather = 166;    // 3 x f32
+constexpr int kOffBodyModify = 178;    // 2 x i8
+constexpr int kOffBodyGroup1 = 180;    // 8 x 5
+constexpr int kOffBodyGroup2 = 220;    // 8 x 5
+
+constexpr int kOffMotionCount  = 9;
+constexpr int kOffMotionStride = 15;
+constexpr int kOffLightStride  = 4;
+constexpr int kOffGroupSteps   = 8;
+constexpr int kOffGroupStride  = 5;
+
+// 固定动作顺序. 不要改成遍历 m_lstMotionButtons —— 那个列表的顺序虽然现在
+// 恰好一致, 但它属于界面实现(加一个"翻面"或调整展示顺序就会整体错位),
+// 而固件里的默认值是按这个顺序写死的
+const char *const kOffMotionNames[kOffMotionCount] =
+{
+    "MotionUp", "MotionDown", "MotionLeft", "MotionRight", "MotionGather",
+    "MotionHCentered", "MotionVCentered", "MotionDisperse", "MotionFlip"
+};
+
+void PutU16BE(QByteArray &qbtData, const int iPos, const quint16 u16Value)
+{
+    qbtData[iPos]     = static_cast<char>(static_cast<quint8>((u16Value >> 8) & 0xFFu));
+    qbtData[iPos + 1] = static_cast<char>(static_cast<quint8>(u16Value & 0xFFu));
+}
+
+
+void PutI16BE(QByteArray &qbtData, const int iPos, const qint16 s16Value)
+{
+    PutU16BE(qbtData, iPos, static_cast<quint16>(s16Value));
+}
+
+
+// float 必须按 IEEE754 大端写: 直接 memcpy 到 QByteArray 是小端机器的内存布局,
+// 下位机按大端解析会得到完全不同的数值(与 generalprotocol.cpp 的 AppendFloatBigEndian 同理)
+void PutF32BE(QByteArray &qbtData, const int iPos, const float fValue)
+{
+    quint32 u32Bits = 0;
+
+    memcpy(&u32Bits, &fValue, sizeof(u32Bits));
+
+    qbtData[iPos]     = static_cast<char>(static_cast<quint8>((u32Bits >> 24) & 0xFFu));
+    qbtData[iPos + 1] = static_cast<char>(static_cast<quint8>((u32Bits >> 16) & 0xFFu));
+    qbtData[iPos + 2] = static_cast<char>(static_cast<quint8>((u32Bits >> 8) & 0xFFu));
+    qbtData[iPos + 3] = static_cast<char>(static_cast<quint8>(u32Bits & 0xFFu));
+}
+
+
+quint16 GetU16BE(const QByteArray &qbtData, const int iPos)
+{
+    return static_cast<quint16>((static_cast<quint8>(qbtData.at(iPos)) << 8)
+                                |  static_cast<quint8>(qbtData.at(iPos + 1)));
+}
+
+
+qint16 GetI16BE(const QByteArray &qbtData, const int iPos)
+{
+    return static_cast<qint16>(GetU16BE(qbtData, iPos));
+}
+
+
+float GetF32BE(const QByteArray &qbtData, const int iPos)
+{
+    const quint32 u32Bits = (static_cast<quint32>(static_cast<quint8>(qbtData.at(iPos))) << 24)
+                          | (static_cast<quint32>(static_cast<quint8>(qbtData.at(iPos + 1))) << 16)
+                          | (static_cast<quint32>(static_cast<quint8>(qbtData.at(iPos + 2))) << 8)
+                          |  static_cast<quint32>(static_cast<quint8>(qbtData.at(iPos + 3)));
+    float fValue = 0.0f;
+
+    memcpy(&fValue, &u32Bits, sizeof(fValue));
+
+    return fValue;
+}
+
+
+// 校验和覆盖 [0 .. 校验字段之前), 与固件 OfflineParamsCalcSum 完全一致
+quint16 OfflineBlobCheckSum(const QByteArray &qbtData)
+{
+    quint32 u32Sum = 0;
+
+    for (int i = 0; i < kOfflineCheckPos; i++)
+    {
+        u32Sum += static_cast<quint8>(qbtData.at(i));
+    }
+
+    return static_cast<quint16>(u32Sum & 0xFFFFu);
+}
+
+
+// 一个参数值在写入前先夹到合理范围: 界面控件本身有 range, 但整包可能来自
+// 别的机器(甚至旧版本配置), 越界值直接丢掉比让它把电机参数改成 0 更好
+float ClampToRange(const float fValue, const float fMin, const float fMax, const float fFallback)
+{
+    if (!(fValue == fValue))            // NaN: 直接退回默认值
+    {
+        return fFallback;
+    }
+
+    return qBound(fMin, fValue, fMax);
+}
+}
+
+
+const ControlPanel::ButtonParams *ControlPanel::FindButtonByName(const QString &qstrName) const
+{
+    for (const ButtonParams &Button : m_lstMotionButtons)
+    {
+        if (Button.qstrName == qstrName)
+        {
+            return &Button;
+        }
+    }
+
+    return nullptr;
+}
+
+
+ControlPanel::ButtonParams *ControlPanel::FindButtonByName(const QString &qstrName)
+{
+    for (ButtonParams &Button : m_lstMotionButtons)
+    {
+        if (Button.qstrName == qstrName)
+        {
+            return &Button;
+        }
+    }
+
+    return nullptr;
+}
+
+
+// 把界面上的"当前参数"打成整包(格式见上面那段注释)。
+// 取值顺序严格按 kOffMotionNames, 不用 m_lstMotionButtons 的遍历顺序 ——
+// 后者是界面的实现细节, 将来换个展示顺序就会让整包整体错位。
+QByteArray ControlPanel::ExportControlParamsBlob(const QDateTime &dtTime) const
+{
+    QByteArray qbtBlob(kOfflineTotalLen, '\0');
+    int iPos = kOfflineHeadLen;     // 头 12 字节留到最后写(魔数/时间戳/校验都不影响偏移)
+
+    // 一组 15 字节: f32 电压 | f32 频率 | f32 时间 | i16 角度 | u8 保持
+    auto PutMotionGroup = [&qbtBlob, &iPos](const float fVoltage, const float fFrequency,
+                                            const float fTimeUse, const qint16 s16Angle,
+                                            const quint8 u8Keep) {
+        PutF32BE(qbtBlob, iPos, fVoltage);          iPos += 4;
+        PutF32BE(qbtBlob, iPos, fFrequency);        iPos += 4;
+        PutF32BE(qbtBlob, iPos, fTimeUse);          iPos += 4;
+        PutI16BE(qbtBlob, iPos, s16Angle);          iPos += 2;
+        qbtBlob[iPos] = static_cast<char>(u8Keep);  iPos += 1;
+    };
+
+    for (int i32Motion = 0; i32Motion < kOffMotionCount; i32Motion++)
+    {
+        // 参数的真身在按钮的参数表里; 界面那三个 spinbox 只是"当前选中按钮"的副本
+        const ButtonParams *pButton = FindButtonByName(QString::fromLatin1(kOffMotionNames[i32Motion]));
+        float fVoltage = 0.0f;
+        float fFrequency = 0.0f;
+        float fTimeUse = 0.0f;
+        int iAngle = 0;
+        bool bKeep = false;
+
+        if (pButton != nullptr && !pButton->qlstMotionParams.isEmpty())
+        {
+            const QMap<QString, QVariant> &mapParams = pButton->qlstMotionParams.first();
+
+            fVoltage   = mapParams.value("voltage").toFloat();
+            fFrequency = mapParams.value("frequency").toFloat();
+            fTimeUse   = mapParams.value("timeuse").toFloat();
+            iAngle     = mapParams.value("angle_offset").toInt();
+            bKeep      = (mapParams.value("keep", 0).toInt() != 0);
+        }
+
+        PutMotionGroup(fVoltage, fFrequency, fTimeUse, static_cast<qint16>(iAngle),
+                       static_cast<quint8>(bKeep ? 1 : 0));
+    }
+
+    // 料仓: 与运动组同宽(15B), 角度字段恒 0 —— 料仓没有相位, 但保持同构能让
+    // 两端的读写代码只写一份, 以后加字段也不会把后续偏移打乱
+    PutMotionGroup(static_cast<float>(ui->dspbBinVoltage->value()),
+                   static_cast<float>(ui->dspbBinFrequency->value()),
+                   static_cast<float>(ui->dspbBinTime->value()),
+                   0,
+                   static_cast<quint8>(ui->cbBinKeep->isChecked() ? 1 : 0));
+
+    // 光源 A~D: 每路 u8 亮度 | u16 时间(秒) | u8 保持
+    QSpinBox *const apBrightness[4] = {ui->spLightABrightness, ui->spLightBBrightness,
+                                       ui->spLightCBrightness, ui->spLightDBrightness};
+    QSpinBox *const apLightTime[4]  = {ui->spLightATime, ui->spLightBTime,
+                                       ui->spLightCTime, ui->spLightDTime};
+    QCheckBox *const apLightKeep[4] = {ui->cbLightAKeep, ui->cbLightBKeep,
+                                       ui->cbLightCKeep, ui->cbLightDKeep};
+    for (int i32Light = 0; i32Light < 4; i32Light++)
+    {
+        qbtBlob[iPos] = static_cast<char>(static_cast<quint8>(apBrightness[i32Light]->value()));
+        iPos += 1;
+        PutU16BE(qbtBlob, iPos, static_cast<quint16>(apLightTime[i32Light]->value()));
+        iPos += 2;
+        qbtBlob[iPos] = static_cast<char>(static_cast<quint8>(apLightKeep[i32Light]->isChecked() ? 1 : 0));
+        iPos += 1;
+    }
+
+    // 聚拢(交替居中)序列的三个时间: 水平段 / 垂直段 / 段间间隔
+    PutF32BE(qbtBlob, iPos, static_cast<float>(ui->dspHMotionTime->value()));   iPos += 4;
+    PutF32BE(qbtBlob, iPos, static_cast<float>(ui->dspVMotionTime->value()));   iPos += 4;
+    PutF32BE(qbtBlob, iPos, static_cast<float>(ui->dspIntervalTime->value()));  iPos += 4;
+
+    // 位置修正系数: i8 水平 / i8 垂直(与协议里 ModifyCoeff 的 -50~50 一致)
+    qbtBlob[iPos] = static_cast<char>(static_cast<qint8>(ui->vsHModify->value()));
+    iPos += 1;
+    qbtBlob[iPos] = static_cast<char>(static_cast<qint8>(ui->hsVModify->value()));
+    iPos += 1;
+
+    // 组合运动 G1 / G2: 8 步 x (i8 动作类型 + f32 运行时间)
+    // 用 GetAllSteps 而不是 GetSteps: 后者会把时间 <= 0 的"不使用"步过滤掉,
+    // 存进 Flash 的必须是完整的 8 步, 否则读回来 S5 以后的步会错位
+    auto PutGroupSteps = [&qbtBlob, &iPos](const GroupMotion *pGroup) {
+        QVector<GroupMotion::Step> lstSteps;
+
+        if (pGroup != nullptr)
+        {
+            lstSteps = pGroup->GetAllSteps();
+        }
+
+        for (int i32Step = 0; i32Step < kOffGroupSteps; i32Step++)
+        {
+            const bool bValid = (i32Step < lstSteps.size());
+            const int iMotion = bValid ? static_cast<int>(lstSteps.at(i32Step).eMotion)
+                                       : static_cast<int>(GroupMotion::MOTION_STOP);
+            const float fTimeUse = bValid ? lstSteps.at(i32Step).fTimeUse : 0.0f;
+
+            qbtBlob[iPos] = static_cast<char>(static_cast<qint8>(iMotion));
+            iPos += 1;
+            PutF32BE(qbtBlob, iPos, fTimeUse);
+            iPos += 4;
+        }
+    };
+
+    PutGroupSteps(m_pGroupMotion1);
+    PutGroupSteps(m_pGroupMotion2);
+
+    // ---- 头: 魔数 / 版本 / 长度 / 保存时刻 ----
+    // 时刻由上位机填(下位机没有 RTC), 读回时原样显示, 用来确认"板子里存的是哪一次"
+    const QDateTime dtSave = dtTime.isValid() ? dtTime : QDateTime::currentDateTime();
+
+    qbtBlob[0] = static_cast<char>(kOfflineMagic0);
+    qbtBlob[1] = static_cast<char>(kOfflineMagic1);
+    qbtBlob[2] = static_cast<char>(kOfflineVersion);
+    PutU16BE(qbtBlob, 3, static_cast<quint16>(kOfflineTotalLen));
+    PutU16BE(qbtBlob, 5, static_cast<quint16>(dtSave.date().year()));
+    qbtBlob[7]  = static_cast<char>(static_cast<quint8>(dtSave.date().month()));
+    qbtBlob[8]  = static_cast<char>(static_cast<quint8>(dtSave.date().day()));
+    qbtBlob[9]  = static_cast<char>(static_cast<quint8>(dtSave.time().hour()));
+    qbtBlob[10] = static_cast<char>(static_cast<quint8>(dtSave.time().minute()));
+    qbtBlob[11] = static_cast<char>(static_cast<quint8>(dtSave.time().second()));
+
+    PutU16BE(qbtBlob, kOfflineCheckPos, OfflineBlobCheckSum(qbtBlob));
+
+    Q_ASSERT(iPos == kOfflineCheckPos);     // 布局改漏一个字段时, Debug 版立刻炸出来
+
+    return qbtBlob;
+}
+
+
+// 只校验, 不动界面: "先验后填"才不会被半截数据改坏参数
+bool ControlPanel::VerifyControlParamsBlob(const QByteArray &qbtBlob, QString *pstrError)
+{
+    const auto SetError = [pstrError](const QString &qstrText) {
+        if (pstrError != nullptr)
+        {
+            *pstrError = qstrText;
+        }
+    };
+
+    if (qbtBlob.size() != kOfflineTotalLen)
+    {
+        SetError(QStringLiteral("数据长度不正确(收到 %1 字节, 应为 %2 字节)")
+                     .arg(qbtBlob.size()).arg(kOfflineTotalLen));
+        return false;
+    }
+
+    if (static_cast<quint8>(qbtBlob.at(0)) != kOfflineMagic0
+        || static_cast<quint8>(qbtBlob.at(1)) != kOfflineMagic1)
+    {
+        SetError(QStringLiteral("数据标识不正确(下位机里还没有保存过控制参数)"));
+        return false;
+    }
+
+    if (static_cast<quint8>(qbtBlob.at(2)) != kOfflineVersion)
+    {
+        SetError(QStringLiteral("参数版本不匹配(下位机为 v%1, 软件需要 v%2), 请重新保存一次")
+                     .arg(static_cast<quint8>(qbtBlob.at(2))).arg(kOfflineVersion));
+        return false;
+    }
+
+    if (GetU16BE(qbtBlob, 3) != static_cast<quint16>(kOfflineTotalLen))
+    {
+        SetError(QStringLiteral("数据长度字段不正确"));
+        return false;
+    }
+
+    const quint16 u16Calc = OfflineBlobCheckSum(qbtBlob);
+    const quint16 u16Recv = GetU16BE(qbtBlob, kOfflineCheckPos);
+    if (u16Calc != u16Recv)
+    {
+        SetError(QStringLiteral("数据校验失败(校验和 0x%1, 应为 0x%2), 数据可能已损坏")
+                     .arg(u16Recv, 4, 16, QLatin1Char('0'))
+                     .arg(u16Calc, 4, 16, QLatin1Char('0')));
+        return false;
+    }
+
+    return true;
+}
+
+
+bool ControlPanel::ImportControlParamsBlob(const QByteArray &qbtBlob, QDateTime *pdtSaved,
+                                           QString *pstrError)
+{
+    if (pdtSaved != nullptr)
+    {
+        *pdtSaved = QDateTime();
+    }
+
+    // 先验后填: 校验不过就一个字节都不动界面, 免得用户看到"改了一半"的参数
+    if (!VerifyControlParamsBlob(qbtBlob, pstrError))
+    {
+        return false;
+    }
+
+    // 时间戳全 0(年 < 2000) = 下位机 Flash 里是出厂默认值, 从未保存过。
+    // 这时不给时间, 由上层弹窗写明"当前为默认参数"
+    QDateTime dtSaved;
+    const int iYear = GetU16BE(qbtBlob, 5);
+    if (iYear >= 2000)
+    {
+        const QDate date(iYear,
+                         qBound(1, static_cast<int>(static_cast<quint8>(qbtBlob.at(7))), 12),
+                         qBound(1, static_cast<int>(static_cast<quint8>(qbtBlob.at(8))), 31));
+        const QTime time(qBound(0, static_cast<int>(static_cast<quint8>(qbtBlob.at(9))), 23),
+                         qBound(0, static_cast<int>(static_cast<quint8>(qbtBlob.at(10))), 59),
+                         qBound(0, static_cast<int>(static_cast<quint8>(qbtBlob.at(11))), 59));
+
+        if (date.isValid() && time.isValid())
+        {
+            dtSaved = QDateTime(date, time);
+        }
+    }
+    if (pdtSaved != nullptr)
+    {
+        *pdtSaved = dtSaved;
+    }
+
+    int iPos = kOfflineHeadLen;
+
+    auto GetMotionGroup = [&qbtBlob, &iPos](float *pfVoltage, float *pfFrequency, float *pfTimeUse,
+                                            int *piAngle, bool *pbKeep) {
+        *pfVoltage   = GetF32BE(qbtBlob, iPos);                             iPos += 4;
+        *pfFrequency = GetF32BE(qbtBlob, iPos);                             iPos += 4;
+        *pfTimeUse   = GetF32BE(qbtBlob, iPos);                             iPos += 4;
+        *piAngle     = GetI16BE(qbtBlob, iPos);                             iPos += 2;
+        *pbKeep      = (static_cast<quint8>(qbtBlob.at(iPos)) != 0);        iPos += 1;
+    };
+
+    // 9 组运动: 写回按钮参数表(不动界面那三个控件, 它们稍后按"当前选中按钮"统一刷新)
+    for (int i32Motion = 0; i32Motion < kOffMotionCount; i32Motion++)
+    {
+        float fVoltage = 0.0f;
+        float fFrequency = 0.0f;
+        float fTimeUse = 0.0f;
+        int iAngle = 0;
+        bool bKeep = false;
+        GetMotionGroup(&fVoltage, &fFrequency, &fTimeUse, &iAngle, &bKeep);
+
+        ButtonParams *pButton = FindButtonByName(QString::fromLatin1(kOffMotionNames[i32Motion]));
+        if (pButton == nullptr)
+        {
+            continue;
+        }
+
+        // 参数表可能是空的: GetSettingParams 在 DefaultConfig.ini 缺失时直接返回,
+        // 那时按钮还没有任何参数。以前这里会跳过, 结果"读回来的值静默丢失" ——
+        // 读一次本该是自愈的机会, 所以缺表就先建一格, 让后面的值有地方落
+        if (pButton->qlstMotionParams.isEmpty())
+        {
+            pButton->qlstMotionParams.append(QMap<QString, QVariant>());
+        }
+
+        // 夹取: 整包可能来自别的机器或旧版本, 越界值(尤其是一切为 0 的坏包)
+        // 直接写进去会把电压/频率改成 0, 电机就白跑了
+        QMap<QString, QVariant> &mapParams = pButton->qlstMotionParams.first();
+        mapParams["voltage"]      = ClampToRange(fVoltage, 0.0f, 24.0f, 0.0f);
+        mapParams["frequency"]    = ClampToRange(fFrequency, 0.0f, 200.0f, 0.0f);
+        mapParams["timeuse"]      = ClampToRange(fTimeUse, 0.0f, static_cast<float>(kMaxTimeUse), 0.0f);
+        mapParams["angle_offset"] = qBound(-kAngleOffsetLimit, iAngle, kAngleOffsetLimit);
+        mapParams["keep"]         = (bKeep ? 1 : 0);
+    }
+
+    // 料仓: 范围取控件自己的(与手动输入允许的范围严格一致, 不在两处各写一份常量)
+    {
+        float fVoltage = 0.0f;
+        float fFrequency = 0.0f;
+        float fTimeUse = 0.0f;
+        int iAngle = 0;
+        bool bKeep = false;
+        GetMotionGroup(&fVoltage, &fFrequency, &fTimeUse, &iAngle, &bKeep);
+
+        ui->dspbBinVoltage->setValue(ClampToRange(fVoltage,
+                                                  ui->dspbBinVoltage->minimum(),
+                                                  ui->dspbBinVoltage->maximum(),
+                                                  ui->dspbBinVoltage->value()));
+        ui->dspbBinFrequency->setValue(ClampToRange(fFrequency,
+                                                    ui->dspbBinFrequency->minimum(),
+                                                    ui->dspbBinFrequency->maximum(),
+                                                    ui->dspbBinFrequency->value()));
+        ui->dspbBinTime->setValue(ClampToRange(fTimeUse,
+                                               ui->dspbBinTime->minimum(),
+                                               ui->dspbBinTime->maximum(),
+                                               ui->dspbBinTime->value()));
+        ui->cbBinKeep->setChecked(bKeep);
+    }
+
+    // 光源 A~D
+    QSpinBox *const apBrightness[4] = {ui->spLightABrightness, ui->spLightBBrightness,
+                                       ui->spLightCBrightness, ui->spLightDBrightness};
+    QSpinBox *const apLightTime[4]  = {ui->spLightATime, ui->spLightBTime,
+                                       ui->spLightCTime, ui->spLightDTime};
+    QCheckBox *const apLightKeep[4] = {ui->cbLightAKeep, ui->cbLightBKeep,
+                                       ui->cbLightCKeep, ui->cbLightDKeep};
+    for (int i32Light = 0; i32Light < 4; i32Light++)
+    {
+        const int iBrightness = static_cast<quint8>(qbtBlob.at(iPos));
+        iPos += 1;
+        const int iLightTime = GetU16BE(qbtBlob, iPos);
+        iPos += 2;
+        const bool bLightKeep = (static_cast<quint8>(qbtBlob.at(iPos)) != 0);
+        iPos += 1;
+
+        apBrightness[i32Light]->setValue(qBound(apBrightness[i32Light]->minimum(), iBrightness,
+                                                apBrightness[i32Light]->maximum()));
+        apLightTime[i32Light]->setValue(qBound(apLightTime[i32Light]->minimum(), iLightTime,
+                                               apLightTime[i32Light]->maximum()));
+        apLightKeep[i32Light]->setChecked(bLightKeep);
+    }
+
+    // 聚拢序列三个时间
+    ui->dspHMotionTime->setValue(ClampToRange(GetF32BE(qbtBlob, iPos),
+                                              ui->dspHMotionTime->minimum(),
+                                              ui->dspHMotionTime->maximum(),
+                                              ui->dspHMotionTime->value()));
+    iPos += 4;
+    ui->dspVMotionTime->setValue(ClampToRange(GetF32BE(qbtBlob, iPos),
+                                              ui->dspVMotionTime->minimum(),
+                                              ui->dspVMotionTime->maximum(),
+                                              ui->dspVMotionTime->value()));
+    iPos += 4;
+    ui->dspIntervalTime->setValue(ClampToRange(GetF32BE(qbtBlob, iPos),
+                                               ui->dspIntervalTime->minimum(),
+                                               ui->dspIntervalTime->maximum(),
+                                               ui->dspIntervalTime->value()));
+    iPos += 4;
+
+    // 位置修正两个滑块(i8, 本来就只可能是 -128~127, 再夹到控件范围)
+    {
+        const int iHModify = static_cast<qint8>(qbtBlob.at(iPos));
+        iPos += 1;
+        const int iVModify = static_cast<qint8>(qbtBlob.at(iPos));
+        iPos += 1;
+
+        ui->vsHModify->setValue(qBound(ui->vsHModify->minimum(), iHModify, ui->vsHModify->maximum()));
+        ui->hsVModify->setValue(qBound(ui->hsVModify->minimum(), iVModify, ui->hsVModify->maximum()));
+    }
+
+    // 组合运动 G1 / G2
+    auto ImportGroupSteps = [&qbtBlob, &iPos](GroupMotion *pGroup) {
+        for (int i32Step = 0; i32Step < kOffGroupSteps; i32Step++)
+        {
+            const int iMotion = static_cast<qint8>(qbtBlob.at(iPos));
+            iPos += 1;
+            const float fTimeUse = GetF32BE(qbtBlob, iPos);
+            iPos += 4;
+
+            if (pGroup != nullptr)
+            {
+                pGroup->SetStep(i32Step, iMotion,
+                                ClampToRange(fTimeUse, 0.0f, static_cast<float>(kMaxTimeUse), 0.0f));
+            }
+        }
+    };
+
+    ImportGroupSteps(m_pGroupMotion1);
+    ImportGroupSteps(m_pGroupMotion2);
+
+    // 界面那套"当前选中按钮"的编辑控件最后统一刷新一次:
+    // 前面只改了参数表, 不刷新的话用户会以为没生效(改一个数才突然跳成新值)
+    if (m_qstrCurrentMotionButton.isEmpty() && !m_lstMotionButtons.isEmpty())
+    {
+        m_qstrCurrentMotionButton = m_lstMotionButtons.first().qstrName;
+        m_lstMotionButtons.first().pButton->setChecked(true);
+    }
+
+    {
+        const QSignalBlocker BlockV(ui->dspbVoltage);
+        const QSignalBlocker BlockF(ui->dspbFrequency);
+        const QSignalBlocker BlockT(ui->dspbTime);
+        const QSignalBlocker BlockK(ui->cbMotionKeep);
+        const QSignalBlocker BlockD(ui->dialAngleRegulation);
+
+        for (const ButtonParams &Button : m_lstMotionButtons)
+        {
+            if (Button.qstrName != m_qstrCurrentMotionButton || Button.qlstMotionParams.isEmpty())
+            {
+                continue;
+            }
+
+            const QMap<QString, QVariant> &mapParams = Button.qlstMotionParams.first();
+
+            ui->dspbVoltage->setValue(mapParams.value("voltage").toFloat());
+            ui->dspbFrequency->setValue(mapParams.value("frequency").toFloat());
+            ui->dspbTime->setValue(mapParams.value("timeuse").toFloat());
+            ui->cbMotionKeep->setChecked(mapParams.value("keep", 0).toInt() != 0);
+            ui->leAngle->setText(QString::number(mapParams.value("angle_offset").toInt()));
+            SetDialDirection(Button.eMotion,
+                             static_cast<int16_t>(mapParams.value("angle_offset").toInt()));
+            break;
+        }
+    }
+
+    Q_ASSERT(iPos == kOfflineCheckPos);
+
+    return true;
 }
 
 

@@ -891,6 +891,10 @@ void ControlWidget::CloseConnection(void)
         ui->pbSaveIP->setEnabled(true);
     }
 
+    // 控制参数拆包事务同理: 断连后剩余的包不再有应答, 键必须放开,
+    // 否则重连后「保存/读取控制参数」永远点不动
+    ResetOfflineUiState();
+
     // 获取IP 期间断连: 事务作废(迟到的应答/超时信号会被 pending 标志挡掉);
     // UDP 发现通道也一并停掉
     m_bGetIpPending = false;
@@ -988,6 +992,17 @@ void ControlWidget::SetConnectSlot(const bool bSet)
                 m_pControlWidget, &ControlPanel::OnSaveKeyParamsResult);
         connect(m_ConnectiveHandler, &ConnectiveHandle::sigSaveKeyParamsResult,
                 m_pModeWidget, &ControlPanel::OnSaveKeyParamsResult);
+
+        // 脱机控制参数(0x51~0x54): 拆包会话全部在通信对象里, 界面只负责
+        // "交整包 / 收整包 + 弹窗"。跨线程一律走信号, 不直接调用对象方法
+        connect(this, &ControlWidget::sigOfflineSaveStart,
+                m_ConnectiveHandler, &ConnectiveHandle::SendOfflineSaveStart);
+        connect(this, &ControlWidget::sigOfflineReadStart,
+                m_ConnectiveHandler, &ConnectiveHandle::SendOfflineReadStart);
+        connect(m_ConnectiveHandler, &ConnectiveHandle::sigOfflineSaveResult,
+                this, &ControlWidget::OnOfflineSaveResult);
+        connect(m_ConnectiveHandler, &ConnectiveHandle::sigOfflineReadResult,
+                this, &ControlWidget::OnOfflineReadResult);
 
         // 保存IP 的结果(成功/失败/超时)由工作线程回传
         connect(m_ConnectiveHandler, &ConnectiveHandle::sigSaveIpResult,
@@ -1692,4 +1707,267 @@ void ControlWidget::OnVoltageResult(const quint16 &u16VoltX10)
 void ControlWidget::OnFirmwareVersionResult(const QString &qstrVersion)
 {
     SetFirmwareVersion(qstrVersion);
+}
+
+
+// ========================= 脱机控制参数(0x51~0x54) =========================
+//
+// 一次事务 = 拆包传输 + 结果弹窗:
+//   保存: 界面各控制按钮的参数 → 274 字节整包(含保存时刻) → 6 个 52 字节的包
+//         → 下位机逐包应答、收齐校验后写 Flash
+//   读取: 逐包读回 → 274 字节整包 → 校验后填回界面 + 弹窗显示包里的保存时刻
+//
+// 切包/应答匹配/超时全在 ConnectiveHandle 里(它才知道引擎队列的节拍),
+// 这里只做三件事: 取参数、发出去、把结果说清楚(成功/失败/超时 + 卡在第几包)。
+//
+// 用哪一份面板: 「配置数据」窗口开着的时候, 用户正在编辑的是 m_pModeWidget ——
+// 只读写运行页那一份, 会让窗口里刚改的值被悄悄丢掉, 或者读回来的值窗口里看不到。
+
+ControlPanel *ControlWidget::OfflineParamPanel(void) const
+{
+    if ((m_pConfigDialog != nullptr) && (m_pModeWidget != nullptr))
+    {
+        return m_pModeWidget;
+    }
+
+    return m_pControlWidget;
+}
+
+
+bool ControlWidget::IsOfflineLinkReady(void) const
+{
+    return (m_ConnectiveHandler != nullptr) && (m_pConnectiveThread != nullptr)
+           && (m_eConnectObject != ConnectObject::ObjectNone);
+}
+
+
+void ControlWidget::UpdateOfflineButtons(void)
+{
+    // 拆包传输是"逐包等应答"的串行过程, 两个事务交错会把引擎里的包索引搅乱,
+    // 所以事务期间两个键一起置灰(不是只有被点的那一个)
+    const bool bPending = m_bOfflineSavePending || m_bOfflineReadPending;
+
+    ui->pbSaveControlParams->setEnabled(!bPending);
+    ui->pbLoadControlParams->setEnabled(!bPending);
+}
+
+
+void ControlWidget::ResetOfflineUiState(void)
+{
+    m_bOfflineSavePending = false;
+    m_bOfflineReadPending = false;
+    UpdateOfflineButtons();
+}
+
+
+void ControlWidget::on_pbSaveControlParams_clicked()
+{
+    if (m_bOfflineSavePending || m_bOfflineReadPending)
+    {
+        return;
+    }
+
+    if (!IsOfflineLinkReady())
+    {
+        QMessageBox::warning(this, "提示", "请先连接下位机，再保存控制参数。");
+        return;
+    }
+
+    ControlPanel *pPanel = OfflineParamPanel();
+    if (pPanel == nullptr)
+    {
+        return;
+    }
+
+    // 必须先告知"保存会停掉执行器": 固件在收到首包时就要停电机/料仓/光源
+    // (擦除一页 Flash 会停顿 20~40ms, 期间中断响应会被拉长, 不能带着 PWM 去写 Flash)。
+    // 用户点"保存参数"时未必意识到正在跑的动作会被打断, 所以先问一句。
+    const auto eRet = QMessageBox::question(
+                this,
+                "确认",
+                QStringLiteral("确定要把主界面上当前的控制参数保存到下位机吗？\n\n"
+                               "保存前会先停止正在执行的运动 / 料仓 / 光源，"
+                               "然后写入下位机 Flash。"),
+                QMessageBox::Yes | QMessageBox::No,
+                QMessageBox::No);
+    if (eRet != QMessageBox::Yes)
+    {
+        return;
+    }
+
+    // 时刻由上位机填(下位机没有 RTC), 读回时显示在弹窗上, 用来确认
+    // "板子里存的是哪一次的参数"
+    m_dtOfflineSaveTime = QDateTime::currentDateTime();
+
+    const QByteArray qbtBlob = pPanel->ExportControlParamsBlob(m_dtOfflineSaveTime);
+
+    m_bOfflineSavePending = true;
+    UpdateOfflineButtons();
+
+    emit sigOfflineSaveStart(qbtBlob);
+}
+
+
+void ControlWidget::on_pbLoadControlParams_clicked()
+{
+    if (m_bOfflineSavePending || m_bOfflineReadPending)
+    {
+        return;
+    }
+
+    if (!IsOfflineLinkReady())
+    {
+        QMessageBox::warning(this, "提示", "请先连接下位机，再读取控制参数。");
+        return;
+    }
+
+    // 读取会覆盖界面上的全部参数。运动中不允许覆盖: 正在跑的那一条用的是
+    // 下发瞬间的快照, 界面却已经显示成新值, 用户会以为电机按新参数在跑
+    const bool bRunning =
+            ((m_pControlWidget != nullptr)
+             && (m_pControlWidget->IsMotionRunning() || m_pControlWidget->IsBinRunning()))
+            || ((m_pModeWidget != nullptr)
+                && (m_pModeWidget->IsMotionRunning() || m_pModeWidget->IsBinRunning()));
+    if (bRunning)
+    {
+        QMessageBox::warning(this, "提示",
+                             QStringLiteral("运动正在执行，读取会覆盖界面参数。\n"
+                                            "请先停止运动，再读取控制参数。"));
+        return;
+    }
+
+    const auto eRet = QMessageBox::question(
+                this,
+                "确认",
+                QStringLiteral("确定要读取下位机里的控制参数吗？\n\n"
+                               "读取后主界面上的控制参数会被下位机 Flash 里的值覆盖。"),
+                QMessageBox::Yes | QMessageBox::No,
+                QMessageBox::No);
+    if (eRet != QMessageBox::Yes)
+    {
+        return;
+    }
+
+    m_bOfflineReadPending = true;
+    UpdateOfflineButtons();
+
+    emit sigOfflineReadStart();
+}
+
+
+void ControlWidget::OnOfflineSaveResult(const int &iResult, const int &iTotalPkts,
+                                        const int &iDonePkts)
+{
+    // 非本次事务的迟到结果(上一轮断连/超时后才到的应答)直接丢掉
+    if (!m_bOfflineSavePending)
+    {
+        return;
+    }
+
+    m_bOfflineSavePending = false;
+    UpdateOfflineButtons();
+
+    if (iResult == 1)
+    {
+        QMessageBox::information(
+                    this, "保存成功",
+                    QStringLiteral("控制参数已保存到下位机 Flash。\n\n"
+                                   "共 %1 包，全部应答正常。\n"
+                                   "保存时刻：%2")
+                        .arg(iTotalPkts)
+                        .arg(m_dtOfflineSaveTime.toString(QStringLiteral("yyyy-MM-dd HH:mm:ss"))));
+        return;
+    }
+
+    // 失败/超时都要说清"卡在第几包": 用户据此能判断是链路断了(第一包就没回来)
+    // 还是数据被拒(最后一包校验不过), 不用盲猜
+    const int iPktNo = qMin(iDonePkts + 1, qMax(iTotalPkts, 1));
+    const QString qstrWhere = QStringLiteral("第 %1 包（共 %2 包）").arg(iPktNo).arg(iTotalPkts);
+
+    if (iResult == 0)
+    {
+        QMessageBox::critical(
+                    this, "保存失败",
+                    QStringLiteral("下位机拒绝了控制参数，写入 Flash 失败。\n\n"
+                                   "失败位置：%1\n"
+                                   "可能原因：下位机 Flash 擦写失败，或两端参数版本不一致。")
+                        .arg(qstrWhere));
+    }
+    else
+    {
+        QMessageBox::warning(
+                    this, "保存超时",
+                    QStringLiteral("下位机没有在规定时间内应答。\n\n"
+                                   "超时位置：%1\n"
+                                   "请检查连接是否正常，然后重试。")
+                        .arg(qstrWhere));
+    }
+}
+
+
+void ControlWidget::OnOfflineReadResult(const int &iResult, const QByteArray &qbtBlob)
+{
+    if (!m_bOfflineReadPending)
+    {
+        return;
+    }
+
+    m_bOfflineReadPending = false;
+    UpdateOfflineButtons();
+
+    if (iResult != 1)
+    {
+        if (iResult == 0)
+        {
+            QMessageBox::critical(this, "读取失败",
+                                  QStringLiteral("下位机拒绝了读取控制参数的请求。\n\n"
+                                                 "可能是下位机正在执行动作，或 Flash 读取失败。"));
+        }
+        else
+        {
+            QMessageBox::warning(this, "读取超时",
+                                 QStringLiteral("下位机没有在规定时间内返回控制参数。\n\n"
+                                                "请检查连接是否正常，然后重试。"));
+        }
+        return;
+    }
+
+    // 整包先过校验再填界面(ImportControlParamsBlob 内部就是这么做的):
+    // 校验不过一个字节都不动, 免得用户看到"改了一半"的参数
+    QDateTime dtSaved;
+    QString qstrError;
+
+    if (!m_pControlWidget->ImportControlParamsBlob(qbtBlob, &dtSaved, &qstrError))
+    {
+        QMessageBox::critical(this, "读取失败",
+                              QStringLiteral("下位机返回的控制参数不合法，界面参数未改动。\n\n%1")
+                                  .arg(qstrError));
+        return;
+    }
+
+    // 「配置数据」窗口开着: 那一份面板也要同步, 否则窗口里显示的还是旧值,
+    // 用户一"应用"就把刚读回来的参数又盖回旧值了
+    if ((m_pConfigDialog != nullptr) && (m_pModeWidget != nullptr))
+    {
+        m_pModeWidget->ImportControlParamsBlob(qbtBlob, nullptr, nullptr);
+    }
+
+    if (dtSaved.isValid())
+    {
+        QMessageBox::information(
+                    this, "读取成功",
+                    QStringLiteral("已读取下位机 Flash 里的控制参数，并更新到界面上。\n\n"
+                                   "参数保存时刻：%1")
+                        .arg(dtSaved.toString(QStringLiteral("yyyy-MM-dd HH:mm:ss"))));
+    }
+    else
+    {
+        // 时间戳全 0 = 下位机 Flash 里没有有效记录, 回的是固件内置的默认参数
+        // (与 DefaultConfig.ini 一致), 这一点必须写明, 否则用户会以为是"某次保存的"
+        QMessageBox::information(
+                    this, "读取成功",
+                    QStringLiteral("已读取下位机的控制参数，并更新到界面上。\n\n"
+                                   "注意：下位机 Flash 中还没有保存过控制参数，"
+                                   "当前读回的是出厂默认值。"));
+    }
 }

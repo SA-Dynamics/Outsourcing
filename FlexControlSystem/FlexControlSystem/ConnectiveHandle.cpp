@@ -29,6 +29,11 @@
 // 超时静默: 旧固件没有 0x19, 现场不该因为"读不到版本号"弹框,
 // 界面显示 "--" 就够了。
 #define GET_FW_VERSION_TIMEOUT_MS   2000
+// 脱机参数保存包 应答超时 ms: 最后一包要落地写一页 Flash(擦 20~40ms + 编程 + 回读),
+// 其余包只是暂存; 统一按 3s 给, 与保存IP 同量级
+#define OFFLINE_SAVE_PKT_TIMEOUT_MS 3000
+// 脱机参数读取包 应答超时 ms: 纯查询, 下位机从 RAM 副本取 52 字节即回, 2s 足够
+#define OFFLINE_READ_PKT_TIMEOUT_MS 2000
 // 接收帧超时 ms(超时后解析状态复位)
 #define RECV_PARSE_TIMEOUT_MS       2000
 // 无限时间动作(0x03/0x07 数据域末尾标志=1)的响应超时 ms。
@@ -98,6 +103,8 @@ ConnectiveHandle::ConnectiveHandle(QObject *parent)
         {SendCmdType::GetKeyParams, {}},
         {SendCmdType::SaveKeyParams, {}},
         {SendCmdType::GetFwVersion, {}},
+        {SendCmdType::OfflineSave, {}},
+        {SendCmdType::OfflineRead, {}},
     };
 
     connect(this, SIGNAL(sigSetUpConnective(QString)), this, SLOT(SetupConnective(QString)));
@@ -161,6 +168,10 @@ void ConnectiveHandle::ResetQueues(void)
         it.value().clear();
     }
     m_qvecRecvBuffer.clear();
+
+    // 断连/重连时把脱机参数事务也作废: 在飞的包已经随链路丢掉,
+    // 留着状态只会让下一次保存/读取被"上一次还没结束"挡掉
+    ResetOfflineTransfer();
 }
 
 
@@ -501,6 +512,126 @@ void ConnectiveHandle::SendGetFirmwareVersionCommand(void)
 
     qDebug() << "send get firmware version";
     m_qmapSendBuffer[SendCmdType::GetFwVersion].append(sSendStruct);
+}
+
+
+// ============================ 脱机控制参数(0x51/0x53) ============================
+
+// 保存: 整包 274 字节 -> 6 个 52 字节的包, 逐包发、逐包等应答
+void ConnectiveHandle::SendOfflineSaveStart(const QByteArray &qbtBlob)
+{
+    if (!m_bChannelOpen)
+    {
+        return;
+    }
+
+    // 上一次保存/读取还没收尾: 不堆叠, 让上一次自己超时收尾
+    if (m_eOfflineXfer != OfflineXfer::None)
+    {
+        qDebug() << "offline save: another transfer in progress";
+        return;
+    }
+
+    // 整包长度不对是程序错误(现场触发不了), 直接回失败让界面解锁按钮
+    if (qbtBlob.size() != GeneralProtocolItems::iOFFLINE_TOTAL_LEN)
+    {
+        qWarning() << "offline save: bad blob size" << qbtBlob.size();
+        emit sigOfflineSaveResult(-1, 0, 0);
+        return;
+    }
+
+    m_qbtOfflineBlob = qbtBlob;
+    m_eOfflineXfer = OfflineXfer::Save;
+    m_u8OfflinePktIndex = 0;
+    m_u8OfflinePktTotal = static_cast<quint8>((qbtBlob.size() + GeneralProtocolItems::iOFFLINE_PKT_PAYLOAD - 1)
+                                              / GeneralProtocolItems::iOFFLINE_PKT_PAYLOAD);
+    m_u8OfflinePktResult = 0xFF;
+
+    qDebug() << "offline save: start," << qbtBlob.size() << "bytes,"
+             << m_u8OfflinePktTotal << "packets";
+
+    QueueOfflineSavePacket();
+}
+
+
+// 读取: 一次只请求一包, 收到 0x54 再请求下一包
+void ConnectiveHandle::SendOfflineReadStart(void)
+{
+    if (!m_bChannelOpen)
+    {
+        return;
+    }
+
+    if (m_eOfflineXfer != OfflineXfer::None)
+    {
+        qDebug() << "offline read: another transfer in progress";
+        return;
+    }
+
+    m_qbtOfflineBlob.clear();
+    m_eOfflineXfer = OfflineXfer::Read;
+    m_u8OfflinePktIndex = 0;
+    m_u8OfflinePktTotal = static_cast<quint8>((GeneralProtocolItems::iOFFLINE_TOTAL_LEN
+                                               + GeneralProtocolItems::iOFFLINE_PKT_PAYLOAD - 1)
+                                              / GeneralProtocolItems::iOFFLINE_PKT_PAYLOAD);
+    m_u8OfflinePktResult = 0xFF;
+
+    qDebug() << "offline read: start," << m_u8OfflinePktTotal << "packets";
+
+    QueueOfflineReadPacket();
+}
+
+
+void ConnectiveHandle::QueueOfflineSavePacket(void)
+{
+    const int iOffset = static_cast<int>(m_u8OfflinePktIndex) * GeneralProtocolItems::iOFFLINE_PKT_PAYLOAD;
+    const QByteArray qbtChunk = m_qbtOfflineBlob.mid(iOffset, GeneralProtocolItems::iOFFLINE_PKT_PAYLOAD);
+
+    QByteArray qbtCmd;
+    m_pProtocol->OfflineSavePacketProtocol(m_u8OfflinePktIndex, qbtChunk, qbtCmd);
+
+    SendCmdStruct sSendStruct;
+    sSendStruct.bRespond = false;
+    sSendStruct.bSent = false;
+    sSendStruct.qbtSend = qbtCmd;
+    sSendStruct.qbtRespond.clear();
+    sSendStruct.i64StartTime = 0;
+    sSendStruct.u32ExpectedRespondTimeThresh = OFFLINE_SAVE_PKT_TIMEOUT_MS;
+
+    m_u8OfflinePktResult = 0xFF;
+    m_qmapSendBuffer[SendCmdType::OfflineSave].append(sSendStruct);
+}
+
+
+void ConnectiveHandle::QueueOfflineReadPacket(void)
+{
+    QByteArray qbtCmd;
+    m_pProtocol->OfflineReadPacketProtocol(m_u8OfflinePktIndex, qbtCmd);
+
+    SendCmdStruct sSendStruct;
+    sSendStruct.bRespond = false;
+    sSendStruct.bSent = false;
+    sSendStruct.qbtSend = qbtCmd;
+    sSendStruct.qbtRespond.clear();
+    sSendStruct.i64StartTime = 0;
+    sSendStruct.u32ExpectedRespondTimeThresh = OFFLINE_READ_PKT_TIMEOUT_MS;
+
+    m_u8OfflinePktResult = 0xFF;
+    m_qbtOfflinePktData.clear();
+    m_qmapSendBuffer[SendCmdType::OfflineRead].append(sSendStruct);
+}
+
+
+// 清事务状态(不动队列: 队列由调用方自己清, 避免在 tick 里重复 clear)
+void ConnectiveHandle::ResetOfflineTransfer(void)
+{
+    m_eOfflineXfer = OfflineXfer::None;
+    m_qbtOfflineBlob.clear();
+    m_u8OfflinePktIndex = 0;
+    m_u8OfflinePktTotal = 0;
+    m_u8OfflinePktResult = 0xFF;
+    m_u8OfflinePktRespIndex = 0;
+    m_qbtOfflinePktData.clear();
 }
 
 
@@ -879,6 +1010,127 @@ void ConnectiveHandle::OnEngineTick(void)
             emit sigGetFirmwareVersionResult(QString());
         }
     }
+
+    // ---- 脱机参数保存(0x51/0x52): 收到这一包的应答才发下一包 ----
+    QVector<SendCmdStruct> &sOfflineSave = m_qmapSendBuffer[SendCmdType::OfflineSave];
+    if (!sOfflineSave.isEmpty())
+    {
+        SendCmdStruct &sItem = sOfflineSave.first();
+
+        if (!sItem.bSent)
+        {
+            if (WriteData(sItem.qbtSend))
+            {
+                sItem.bSent = true;
+                sItem.i64StartTime = i64Now;
+            }
+        }
+        else if (sItem.bRespond)
+        {
+            // 先把要用的值取出来: removeFirst() 之后 sItem 就悬空了
+            const bool bAccepted = (m_u8OfflinePktResult == GeneralProtocolItems::u8OFFLINE_SAVE_OK);
+            const int iDone = static_cast<int>(m_u8OfflinePktIndex) + 1;
+            const int iTotal = static_cast<int>(m_u8OfflinePktTotal);
+
+            sOfflineSave.removeFirst();
+
+            if (!bAccepted)
+            {
+                // 下位机判这一包失败(包序错/校验错/写 Flash 失败): 整次作废。
+                // 不自动重试 —— 同样的数据再发一遍只会得到同样的结果,
+                // 让用户看到"卡在第几包"比闷头重试有用
+                qDebug() << "offline save: rejected at packet" << iDone << "/" << iTotal;
+                ResetOfflineTransfer();
+                emit sigOfflineSaveResult(0, iTotal, iDone);
+            }
+            else if (iDone < iTotal)
+            {
+                m_u8OfflinePktIndex = static_cast<quint8>(iDone);
+                QueueOfflineSavePacket();
+            }
+            else
+            {
+                qDebug() << "offline save: done," << iTotal << "packets";
+                ResetOfflineTransfer();
+                emit sigOfflineSaveResult(1, iTotal, iTotal);
+            }
+        }
+        else if (i64Now - sItem.i64StartTime >= sItem.u32ExpectedRespondTimeThresh)
+        {
+            const int iDone = static_cast<int>(m_u8OfflinePktIndex);
+            const int iTotal = static_cast<int>(m_u8OfflinePktTotal);
+
+            qDebug() << "offline save respond timeout at packet" << iDone << "/" << iTotal;
+            sOfflineSave.clear();
+            ResetOfflineTransfer();
+            emit sigOfflineSaveResult(-1, iTotal, iDone);
+        }
+    }
+
+    // ---- 脱机参数读取(0x53/0x54): 收到一包载荷就请求下一包 ----
+    QVector<SendCmdStruct> &sOfflineRead = m_qmapSendBuffer[SendCmdType::OfflineRead];
+    if (!sOfflineRead.isEmpty())
+    {
+        SendCmdStruct &sItem = sOfflineRead.first();
+
+        if (!sItem.bSent)
+        {
+            if (WriteData(sItem.qbtSend))
+            {
+                sItem.bSent = true;
+                sItem.i64StartTime = i64Now;
+            }
+        }
+        else if (sItem.bRespond)
+        {
+            const bool bOk = (m_u8OfflinePktResult == GeneralProtocolItems::u8OFFLINE_READ_OK);
+            const int iDone = static_cast<int>(m_u8OfflinePktIndex) + 1;
+            const int iTotal = static_cast<int>(m_u8OfflinePktTotal);
+
+            if (bOk)
+            {
+                m_qbtOfflineBlob.append(m_qbtOfflinePktData);
+            }
+
+            sOfflineRead.removeFirst();
+
+            if (!bOk)
+            {
+                // 下位机回"读取失败": 目前只有"包索引越界"这一种(整包永远在 RAM 里)
+                qDebug() << "offline read: rejected at packet" << iDone << "/" << iTotal;
+                ResetOfflineTransfer();
+                emit sigOfflineReadResult(0, QByteArray());
+            }
+            else if (m_qbtOfflineBlob.size() >= GeneralProtocolItems::iOFFLINE_TOTAL_LEN)
+            {
+                // 够整包长度就收工; 多出来的字节(理论上没有)截掉, 不把脏数据交给界面
+                const QByteArray qbtBlob = m_qbtOfflineBlob.left(GeneralProtocolItems::iOFFLINE_TOTAL_LEN);
+
+                qDebug() << "offline read: done," << qbtBlob.size() << "bytes";
+                ResetOfflineTransfer();
+                emit sigOfflineReadResult(1, qbtBlob);
+            }
+            else if (iDone < iTotal)
+            {
+                m_u8OfflinePktIndex = static_cast<quint8>(iDone);
+                QueueOfflineReadPacket();
+            }
+            else
+            {
+                // 包数发完了还凑不满整包: 下位机回的载荷被截断过, 按失败处理
+                qDebug() << "offline read: short data" << m_qbtOfflineBlob.size();
+                ResetOfflineTransfer();
+                emit sigOfflineReadResult(0, QByteArray());
+            }
+        }
+        else if (i64Now - sItem.i64StartTime >= sItem.u32ExpectedRespondTimeThresh)
+        {
+            qDebug() << "offline read respond timeout at packet" << m_u8OfflinePktIndex;
+            sOfflineRead.clear();
+            ResetOfflineTransfer();
+            emit sigOfflineReadResult(-1, QByteArray());
+        }
+    }
 }
 
 
@@ -951,7 +1203,7 @@ void ConnectiveHandle::RecvMessageHandle(void)
     {
         m_qmapSendBuffer[SendCmdType::LightOn].first().bRespond = true;
     }
-    // 光源关闭完成(0x0E): 保持时间到时下位机也会自发该帧(带索引, 0=全关),
+    // 光源关闭完成(0x0E): 0x0D 的应答与保持时间到的自发熄灭帧都是它(带索引, 0=全关),
     // 无论是否对应队列指令, 都先发 sigLightOffFinish 让界面复位对应路按钮;
     // 该帧不做入队期望帧的整帧比对, 而是按下方兼容规则匹配队列
     else if (qbtFrame.size() >= 8 &&
@@ -1054,6 +1306,46 @@ void ConnectiveHandle::RecvMessageHandle(void)
         m_u8FwVersionMinor = static_cast<uint8_t>(qbtFrame.at(5));
         m_u8FwVersionPatch = static_cast<uint8_t>(qbtFrame.at(6));
         m_qmapSendBuffer[SendCmdType::GetFwVersion].first().bRespond = true;
+    }
+    // 脱机参数保存应答(0x52): 数据域 1 字节(0=成功 1=失败), 按命令码 + 长度识别
+    else if (!m_qmapSendBuffer[SendCmdType::OfflineSave].isEmpty() &&
+             qbtFrame.size() >= 7 &&
+             static_cast<uint8_t>(qbtFrame.at(2)) == GeneralProtocolItems::u8FW_OFFLINE_SAVE_RESPOND &&
+             static_cast<uint8_t>(qbtFrame.at(3)) == 1)
+    {
+        m_u8OfflinePktResult = static_cast<uint8_t>(qbtFrame.at(4));
+        m_qmapSendBuffer[SendCmdType::OfflineSave].first().bRespond = true;
+    }
+    // 脱机参数读取应答(0x54): 两种形态
+    //   失败: 长度 1     -> [非 0]
+    //   成功: 长度 2+n   -> [0][包索引][载荷 n]
+    else if (!m_qmapSendBuffer[SendCmdType::OfflineRead].isEmpty() &&
+             qbtFrame.size() >= 7 &&
+             static_cast<uint8_t>(qbtFrame.at(2)) == GeneralProtocolItems::u8FW_OFFLINE_READ_RESPOND)
+    {
+        const uint8_t u8Len = static_cast<uint8_t>(qbtFrame.at(3));
+        const uint8_t u8Status = static_cast<uint8_t>(qbtFrame.at(4));
+
+        // 整帧长度必须与长度域自洽, 否则是错帧/截断帧, 不收
+        if (qbtFrame.size() == 8 + u8Len)
+        {
+            if (u8Len == 1)
+            {
+                // 失败应答: 不带索引, 直接判本次读取失败
+                m_u8OfflinePktResult = u8Status;
+                m_qbtOfflinePktData.clear();
+                m_qmapSendBuffer[SendCmdType::OfflineRead].first().bRespond = true;
+            }
+            else if ((u8Status == GeneralProtocolItems::u8OFFLINE_READ_OK) &&
+                     (static_cast<uint8_t>(qbtFrame.at(5)) == m_u8OfflinePktIndex))
+            {
+                // 索引必须与本次请求的一致: 上一次读取迟到的应答不能算进这一次
+                m_u8OfflinePktResult = u8Status;
+                m_u8OfflinePktRespIndex = static_cast<uint8_t>(qbtFrame.at(5));
+                m_qbtOfflinePktData = qbtFrame.mid(6, u8Len - 2);
+                m_qmapSendBuffer[SendCmdType::OfflineRead].first().bRespond = true;
+            }
+        }
     }
 
     qDebug() << "remove recv info" << qbtFrame;

@@ -407,6 +407,32 @@
                </spacer>
               </item>
               <item>
+               <widget class="QPushButton" name="pbSaveControlParams">
+                <property name="minimumSize">
+                 <size>
+                  <width>104</width>
+                  <height>28</height>
+                 </size>
+                </property>
+                <property name="text">
+                 <string>保存控制参数</string>
+                </property>
+               </widget>
+              </item>
+              <item>
+               <widget class="QPushButton" name="pbLoadControlParams">
+                <property name="minimumSize">
+                 <size>
+                  <width>104</width>
+                  <height>28</height>
+                 </size>
+                </property>
+                <property name="text">
+                 <string>读取控制参数</string>
+                </property>
+               </widget>
+              </item>
+              <item>
                <widget class="QPushButton" name="pbControl2Mode">
                 <property name="minimumSize">
                  <size>

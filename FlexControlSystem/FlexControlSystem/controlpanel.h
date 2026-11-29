@@ -7,6 +7,7 @@
 #include <QTimer>
 #include <QList>
 #include <QPixmap>
+#include <QDateTime>
 
 #include "generalprotocol.h"
 //#include "ConnectiveHandle.h"
@@ -94,6 +95,20 @@ public:
     void NewSettings(const QString &qstrFile);
     void CopyButtonParams(const ControlPanel *pOther);
 
+    // ---- 脱机控制参数(2026-11-29 二十九次, 协议第 14/15 节) ----
+    // 把"主界面各控制按钮对应的参数"打成一个 274 字节的整包(含保存时刻与
+    // 校验和), 由 ConnectiveHandle 按 52 字节切片发给下位机存 Flash。
+    // 整包格式见 controlpanel.cpp 里"脱机控制参数整包"那段注释。
+    QByteArray ExportControlParamsBlob(const QDateTime &dtTime) const;
+    // 校验整包(长度/魔数/版本/校验和), 通过返回 true; 失败时把原因写进
+    // pstrError(可直接拿去弹框)。不改界面, 供"先验后填"用。
+    static bool VerifyControlParamsBlob(const QByteArray &qbtBlob, QString *pstrError);
+    // 把读回来的整包填进界面: 各参数控件 + 按钮参数表 + 组合运动 8 步。
+    // 内部先 VerifyControlParamsBlob, 失败直接返回 false 且不动界面。
+    // 成功时 *pdtSaved 是包里带的保存时刻(全 0 = 下位机从未保存过, 是默认值)
+    bool ImportControlParamsBlob(const QByteArray &qbtBlob, QDateTime *pdtSaved,
+                                 QString *pstrError);
+
 private:
     Ui::ControlPanel *ui;
 
@@ -101,6 +116,9 @@ private:
     QList<ButtonParams> m_lstMotionButtons;
     QString m_qstrCurrentMotionButton;
     void GetSettingParams(const QString &qstrFileName);
+    // 按名字找运动按钮参数(脱机参数整包按固定顺序取值/回填, 不依赖列表顺序)
+    const ButtonParams *FindButtonByName(const QString &qstrName) const;
+    ButtonParams *FindButtonByName(const QString &qstrName);
 
     ProtocolHandle *m_pProtocol;
     QString m_qstrCurrentSettingPath;

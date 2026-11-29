@@ -397,7 +397,9 @@ void GeneralProtocol::LightOnProtocol(const uint8_t u8Index, const uint8_t u8Bri
 
 
 // 关闭光源(0x0D/0x0E): u8Index = 1/2/3/4 只关 A/B/C/D, 0 关闭全部
-// 各路光源独立控制, 关闭指定路时必须带上索引
+// 两帧的数据域都恒为 1 字节索引(2026-11-29 协议统一):
+//   旧格式"长度 0"只能表示全关, 且上位机无法区分"全关"和"老固件没带索引",
+//   所以回帧一律按全关处理 —— 关一路会把四路按钮全解锁。去掉这种双格式即可。
 void GeneralProtocol::LightOffProtocol(const uint8_t u8Index, QByteArray &qbtCmd, QByteArray &qbtRespond)
 {
     // 上位机发送
@@ -406,17 +408,9 @@ void GeneralProtocol::LightOffProtocol(const uint8_t u8Index, QByteArray &qbtCmd
 
     qbtCmd.append(u8SW_LIGHT_OFF_CMD);
 
-    if (u8Index == u8SW_LIGHT_INDEX_ALL)
-    {
-        // 关闭全部: 保持协议原始格式(长度 0, 无数据域)
-        qbtCmd.append(uint8_t(0));
-    }
-    else
-    {
-        // 关闭指定光源: 数据域 1 字节索引(协议扩展, 下位机两种都兼容)
-        qbtCmd.append(uint8_t(1));
-        qbtCmd.append(u8Index);
-    }
+    // 数据域恒 1 字节索引: 0 = 全部, 1~4 = A~D
+    qbtCmd.append(uint8_t(1));
+    qbtCmd.append(u8Index);
 
     AddCheckSum(qbtCmd);
 
@@ -430,7 +424,8 @@ void GeneralProtocol::LightOffProtocol(const uint8_t u8Index, QByteArray &qbtCmd
     qbtRespond.append(u8FRAME_HEAD2);
 
     qbtRespond.append(u8FW_LIGHT_OFF_RESPOND);
-    qbtRespond.append(uint8_t(0));
+    qbtRespond.append(uint8_t(1));
+    qbtRespond.append(u8Index);
 
     AddCheckSum(qbtRespond);
 
@@ -615,6 +610,47 @@ void GeneralProtocol::SaveKeyParamsProtocol(const GeneralKeyParams::KeyParams &s
 
 // 获取固件版本(0x19): 数据域 1 字节 0x01; 下位机回 0x1A + 3 字节(主/次/修订)
 // 与获取电压同构: 应答内容随固件变化, 不生成期望帧, 由 ConnectiveHandle 按命令码匹配
+// 脱机参数保存包(0x51): 数据域 = 包索引 1 字节 + 本包载荷(<=52 字节)
+// 载荷由 ControlPanel 按 52 字节切好传进来, 这里不关心它是整包的第几段;
+// 下位机靠索引把它放回整包的对应位置, 所以索引必须与切片顺序严格一致
+void GeneralProtocol::OfflineSavePacketProtocol(const quint8 u8Index, const QByteArray &qbtChunk,
+                                               QByteArray &qbtCmd)
+{
+    qbtCmd.clear();
+    qbtCmd.append(u8FRAME_HEAD1);
+    qbtCmd.append(u8FRAME_HEAD2);
+
+    qbtCmd.append(u8SW_OFFLINE_SAVE_CMD);
+    qbtCmd.append(static_cast<uint8_t>(1 + qbtChunk.size()));
+    qbtCmd.append(static_cast<char>(u8Index));
+    qbtCmd.append(qbtChunk);
+
+    AddCheckSum(qbtCmd);
+
+    qbtCmd.append(u8FRAME_TAIL1);
+    qbtCmd.append(u8FRAME_TAIL2);
+}
+
+
+// 脱机参数读取包(0x53): 数据域 = 包索引 1 字节
+// 一次只读一包: 下位机按索引从 RAM 副本里取 52 字节(末包可能不足), 回 0x54
+void GeneralProtocol::OfflineReadPacketProtocol(const quint8 u8Index, QByteArray &qbtCmd)
+{
+    qbtCmd.clear();
+    qbtCmd.append(u8FRAME_HEAD1);
+    qbtCmd.append(u8FRAME_HEAD2);
+
+    qbtCmd.append(u8SW_OFFLINE_READ_CMD);
+    qbtCmd.append(uint8_t(1));
+    qbtCmd.append(static_cast<char>(u8Index));
+
+    AddCheckSum(qbtCmd);
+
+    qbtCmd.append(u8FRAME_TAIL1);
+    qbtCmd.append(u8FRAME_TAIL2);
+}
+
+
 void GeneralProtocol::GetFirmwareVersionProtocol(QByteArray &qbtCmd)
 {
     qbtCmd.append(u8FRAME_HEAD1);

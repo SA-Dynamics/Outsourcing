@@ -202,6 +202,50 @@ static void ParseLightData(SerialInfo *pInfoWrite, SerialDataType *pSerial)
 
 
 
+// 脱机运动 / 脱机料仓(0x31 / 0x35): 数据域 = 索引 1B + 时间 4B(sx10) + 无限标志 1B
+//
+// 与联机 0x03/0x07 的布局不同(那个是 索引+电压2+频率2+时间4+角度2+系数2+无限1),
+// 所以不能复用 ParseMotionData: 帧短了 8 字节, 按联机布局读会把帧尾的校验字节
+// 当成时间的一部分。电压/频率/角度/系数不在帧里, 执行时由 FlexControl 从
+// Flash 参数补齐(OfflineParamsGetMotion / OfflineParamsGetBin)。
+static void ParseOfflineMotionData(SerialInfo *pInfoWrite, SerialDataType *pSerial)
+{
+	const uint16_t u16Base = pSerial->sRecv.u16DataIndex;
+
+	pInfoWrite->u8MotionIndex =
+		pSerial->sRecv.u8RecvBuffer[(u16Base + 2) % UART_RECV_DATA_BUFFER_SIZE];
+
+	// 时间 4 字节大端, 单位 0.1s; 每字节先转 uint32_t 再移位(同 ParseMotionData)
+	pInfoWrite->fMotionTimeUse = (float)(((uint32_t)pSerial->sRecv.u8RecvBuffer[(u16Base + 3) % UART_RECV_DATA_BUFFER_SIZE] << 24) |
+								((uint32_t)pSerial->sRecv.u8RecvBuffer[(u16Base + 4) % UART_RECV_DATA_BUFFER_SIZE] << 16) |
+								((uint32_t)pSerial->sRecv.u8RecvBuffer[(u16Base + 5) % UART_RECV_DATA_BUFFER_SIZE] << 8) |
+								((uint32_t)pSerial->sRecv.u8RecvBuffer[(u16Base + 6) % UART_RECV_DATA_BUFFER_SIZE])) / 10.0f;
+
+	pInfoWrite->u8InfiniteTime =
+		pSerial->sRecv.u8RecvBuffer[(u16Base + 7) % UART_RECV_DATA_BUFFER_SIZE];
+}
+
+
+// 脱机开光源(0x39): 数据域 = 索引 1B + 保持时间 4B(sx10) + 无限标志 1B
+// 亮度不在帧里 —— 从 Flash 参数取(OfflineParamsGetLightBrightness)。
+static void ParseOfflineLightData(SerialInfo *pInfoWrite, SerialDataType *pSerial)
+{
+	const uint16_t u16Base = pSerial->sRecv.u16DataIndex;
+
+	pInfoWrite->u8LightIndex =
+		pSerial->sRecv.u8RecvBuffer[(u16Base + 2) % UART_RECV_DATA_BUFFER_SIZE];
+
+	pInfoWrite->u32LightKeepTime = ((uint32_t)pSerial->sRecv.u8RecvBuffer[(u16Base + 3) % UART_RECV_DATA_BUFFER_SIZE] << 24) |
+								((uint32_t)pSerial->sRecv.u8RecvBuffer[(u16Base + 4) % UART_RECV_DATA_BUFFER_SIZE] << 16) |
+								((uint32_t)pSerial->sRecv.u8RecvBuffer[(u16Base + 5) % UART_RECV_DATA_BUFFER_SIZE] << 8) |
+								((uint32_t)pSerial->sRecv.u8RecvBuffer[(u16Base + 6) % UART_RECV_DATA_BUFFER_SIZE]);
+
+	pInfoWrite->u8InfiniteTime =
+		pSerial->sRecv.u8RecvBuffer[(u16Base + 7) % UART_RECV_DATA_BUFFER_SIZE];
+}
+
+
+
 // 解析保存IP指令: 数据域 = 4 字节 IP(按顺序 IP0~IP3)
 static void ParseIpData(SerialInfo *pInfoWrite, SerialDataType *pSerial)
 {
@@ -314,6 +358,103 @@ void ParseUartData(SerialDataType *pSerial)
 			}
 			sInfo.eInfo = INFO_SAVE_KEY_PARAMS;
 			ParseSerialKeyParamsData(&sInfo, pSerial);
+			break;
+
+		// 脱机参数保存包(2026-11-29 二十九次, 协议第 14 节):
+		// 数据域 = 包索引 1B + 载荷(1~52B)。长度不符直接丢弃 —— 少了索引就
+		// 没法定位这一包该放在整包的哪个位置, 收下只会把参数搅乱。
+		case 0x51:
+		{
+			const uint8_t u8OfflineLen = pSerial->sRecv.u8RecvBuffer[(pSerial->sRecv.u16DataIndex + 1) % UART_RECV_DATA_BUFFER_SIZE];
+			uint8_t i;
+
+			if ((u8OfflineLen < 2u) || (u8OfflineLen > (uint8_t)(1u + OFFLINE_PARAMS_PKT_PAYLOAD)))
+			{
+				return;
+			}
+
+			sInfo.eInfo = INFO_OFFLINE_SAVE;
+			sInfo.u8OfflineIndex = pSerial->sRecv.u8RecvBuffer[(pSerial->sRecv.u16DataIndex + 2) % UART_RECV_DATA_BUFFER_SIZE];
+			sInfo.u8OfflineLen = (uint8_t)(u8OfflineLen - 1u);
+
+			for (i = 0u; i < sInfo.u8OfflineLen; i++)
+			{
+				sInfo.u8OfflineData[i] = pSerial->sRecv.u8RecvBuffer[(pSerial->sRecv.u16DataIndex + 3u + i) % UART_RECV_DATA_BUFFER_SIZE];
+			}
+			break;
+		}
+
+		// 脱机参数读取请求(协议第 15 节): 数据域 1 字节 = 包索引
+		case 0x53:
+			if (pSerial->sRecv.u8RecvBuffer[(pSerial->sRecv.u16DataIndex + 1) % UART_RECV_DATA_BUFFER_SIZE] != 1u)
+			{
+				return;
+			}
+			sInfo.eInfo = INFO_OFFLINE_READ;
+			sInfo.u8OfflineIndex = pSerial->sRecv.u8RecvBuffer[(pSerial->sRecv.u16DataIndex + 2) % UART_RECV_DATA_BUFFER_SIZE];
+			break;
+
+		// ================= 脱机执行指令(2026-11-29 三十次, 协议第 11/12/13 节) =================
+		// 全部按"字节数必须精确相等"校验: 脱机帧比联机短, 少收/多收一个字节就会
+		// 把时间读成 x10 的错位值(比如 3.0s 变成 30s), 现场表现是"动作时长完全不对",
+		// 而且不报错 —— 这种"看起来正常但参数是错的"比直接丢弃难查得多。
+
+		// 脱机运动: 索引 1B + 时间 4B(sx10) + 无限 1B
+		case 0x31:
+			if (pSerial->sRecv.u8RecvBuffer[(pSerial->sRecv.u16DataIndex + 1) % UART_RECV_DATA_BUFFER_SIZE] != 6u)
+			{
+				return;
+			}
+			sInfo.eInfo = INFO_OFFLINE_MOTION;
+			ParseOfflineMotionData(&sInfo, pSerial);
+			break;
+
+		// 脱机停止运动: 无数据
+		case 0x33:
+			if (pSerial->sRecv.u8RecvBuffer[(pSerial->sRecv.u16DataIndex + 1) % UART_RECV_DATA_BUFFER_SIZE] != 0u)
+			{
+				return;
+			}
+			sInfo.eInfo = INFO_OFFLINE_STOP_MOTION;
+			break;
+
+		// 脱机料仓: 布局与脱机运动相同(索引固定 1, 但仍按帧里的值走)
+		case 0x35:
+			if (pSerial->sRecv.u8RecvBuffer[(pSerial->sRecv.u16DataIndex + 1) % UART_RECV_DATA_BUFFER_SIZE] != 6u)
+			{
+				return;
+			}
+			sInfo.eInfo = INFO_OFFLINE_BIN_MOTION;
+			ParseOfflineMotionData(&sInfo, pSerial);
+			break;
+
+		// 脱机停止料仓: 无数据
+		case 0x37:
+			if (pSerial->sRecv.u8RecvBuffer[(pSerial->sRecv.u16DataIndex + 1) % UART_RECV_DATA_BUFFER_SIZE] != 0u)
+			{
+				return;
+			}
+			sInfo.eInfo = INFO_OFFLINE_STOP_BIN;
+			break;
+
+		// 脱机开光源: 索引 1B + 保持时间 4B(sx10) + 无限 1B
+		case 0x39:
+			if (pSerial->sRecv.u8RecvBuffer[(pSerial->sRecv.u16DataIndex + 1) % UART_RECV_DATA_BUFFER_SIZE] != 6u)
+			{
+				return;
+			}
+			sInfo.eInfo = INFO_OFFLINE_LIGHT_ON;
+			ParseOfflineLightData(&sInfo, pSerial);
+			break;
+
+		// 脱机关光源: 索引 1B(0=全部, 1~4=A~D), 长度必须为 1
+		case 0x3B:
+			if (pSerial->sRecv.u8RecvBuffer[(pSerial->sRecv.u16DataIndex + 1) % UART_RECV_DATA_BUFFER_SIZE] != 1u)
+			{
+				return;
+			}
+			sInfo.eInfo = INFO_OFFLINE_LIGHT_OFF;
+			sInfo.u8LightIndex = pSerial->sRecv.u8RecvBuffer[(pSerial->sRecv.u16DataIndex + 2) % UART_RECV_DATA_BUFFER_SIZE];
 			break;
 
 		default:
@@ -599,13 +740,16 @@ static void SendHeartBeat(void)
 }
 
 
-static void SendMotionFinish(uint8_t u8Index)
+// 运动完成反馈: 0x04(联机) / 0x32(脱机), 数据 = 索引 + 0x01
+// 手写缓冲区而不是走 SaveRespondFrame: 0x04 是历史最长寿的一帧, 现场有按
+// MOTION_FINISH_RESPOND_SIZE 对齐的抓包脚本, 保持字节布局不变更稳妥。
+void SendMotionFinishRespond(const uint8_t u8Cmd, const uint8_t u8Index)
 {
 	uint8_t u8Buffer[MOTION_FINISH_RESPOND_SIZE] = {0};
 
 	u8Buffer[0] = 0x55;
 	u8Buffer[1] = 0xAA;
-	u8Buffer[2] = 0x04;
+	u8Buffer[2] = u8Cmd;
 	u8Buffer[3] = 0x02;
 	u8Buffer[4] = u8Index;
 	u8Buffer[5] = 0x01;
@@ -664,36 +808,87 @@ static void SaveRespondFrame(const uint8_t u8Cmd, const uint8_t *pData, const ui
 }
 
 
-// 料仓运动完成反馈: 0x08, 数据 = 索引 + 0x01
-static void SendBinMotionFinish(uint8_t u8Index)
+// 运动停止反馈: 0x06(联机) / 0x34(脱机), 无数据
+void SendMotionStopRespond(const uint8_t u8Cmd)
+{
+	SaveRespondFrame(u8Cmd, NULL, 0);
+}
+
+
+// 料仓运动完成反馈: 0x08(联机) / 0x36(脱机), 数据 = 索引 + 0x01
+// 命令字由调用方给: 联机入队时传 0x08, 脱机(0x35)入队时传 0x36
+void SendBinMotionFinishRespond(const uint8_t u8Cmd, const uint8_t u8Index)
 {
 	uint8_t u8Data[2] = {u8Index, 0x01};
-	SaveRespondFrame(0x08, u8Data, 2);
+	SaveRespondFrame(u8Cmd, u8Data, 2);
 }
 
 
-// 料仓停止反馈: 0x0A, 无数据
-static void SendBinMotionStop(void)
+// 料仓停止反馈: 0x0A(联机) / 0x38(脱机), 无数据
+void SendBinMotionStopRespond(const uint8_t u8Cmd)
 {
-	SaveRespondFrame(0x0A, NULL, 0);
+	SaveRespondFrame(u8Cmd, NULL, 0);
 }
 
 
-// 光源开启反馈: 0x0C, 数据 = 光源索引
-static void SendLightOn(uint8_t u8Index)
+// 光源开启反馈: 0x0C(联机) / 0x3A(脱机), 数据 = 光源索引
+void SendLightOnRespond(const uint8_t u8Cmd, const uint8_t u8Index)
 {
-	SaveRespondFrame(0x0C, &u8Index, 1);
+	SaveRespondFrame(u8Cmd, &u8Index, 1);
 }
 
 
-// 光源关闭反馈: 0x0E, 无数据
-static void SendLightOff(void)
+// 光源关闭反馈: 0x0E(联机) / 0x3C(脱机), 数据 = 光源索引(0 = 全部, 1~4 = A~D)
+// 2026-11-29: 协议改为必带索引。原来回"长度 0"的帧上位机只能按"全关"处理,
+// 关 A 会把 B/C/D 的按钮一起解锁(灯其实还亮着), 现场表现像"统一关闭"。
+void SendLightOffRespond(const uint8_t u8Cmd, const uint8_t u8Index)
 {
-	SaveRespondFrame(0x0E, NULL, 0);
+	SaveRespondFrame(u8Cmd, &u8Index, 1);
+}
+
+
+// 脱机参数保存应答: 0x52, 数据域 1 字节(0 = 成功, 1 = 失败)
+// 只有"收齐 + 整包校验通过 + 写 Flash 回读一致"才回 0
+void SendOfflineSaveRespond(const uint8_t u8Status)
+{
+	SaveRespondFrame(0x52, &u8Status, 1);
+}
+
+
+// 脱机参数读取应答: 0x54
+//   成功: 数据域 = [0][包索引][载荷 0~52 字节]
+//   失败: 数据域 = [非 0](索引越界), 不带索引和载荷
+// 整帧最长 8 + 2 + 52 = 62 字节, 在 UART_SEND_DATA_LEN(64) 之内
+void SendOfflineReadRespond(const uint8_t u8Status, const uint8_t u8Index,
+							const uint8_t *pData, const uint8_t u8Len)
+{
+	uint8_t au8Data[2u + OFFLINE_PARAMS_PKT_PAYLOAD];
+	uint8_t u8CopyLen = u8Len;
+	uint8_t u8Total = 1u;
+
+	au8Data[0] = u8Status;
+
+	if ((u8Status == 0u) && (pData != NULL) && (u8Len > 0u))
+	{
+		if (u8CopyLen > (uint8_t)OFFLINE_PARAMS_PKT_PAYLOAD)
+		{
+			u8CopyLen = (uint8_t)OFFLINE_PARAMS_PKT_PAYLOAD;
+		}
+
+		au8Data[1] = u8Index;
+		memcpy(&au8Data[2], pData, u8CopyLen);
+		u8Total = (uint8_t)(2u + u8CopyLen);
+	}
+
+	SaveRespondFrame(0x54, au8Data, u8Total);
 }
 
 
 // 发送上位机数据的响应
+// 注意: 这里只处理"命令字固定"的应答。联机/脱机共用、只有命令字不同的 6 个
+// 应答(0x04/0x06/0x08/0x0A/0x0C/0x0E 与 0x32/0x34/0x36/0x38/0x3A/0x3C) 由
+// FlexControl 直接调 SendXxxRespond(u8Cmd, ...), 因为命令字取决于"这条动作是
+// 谁下的", 通信层不该替业务层做这个判断。
 void SendSerialRespond(const RespondType eType, void *pParams)
 {
 	switch (eType)
@@ -703,28 +898,28 @@ void SendSerialRespond(const RespondType eType, void *pParams)
 			break;
 
 		case RESPOND_MOTION_FINISH:
-			SendMotionFinish(*(uint8_t *)pParams);
+			SendMotionFinishRespond(0x04, *(uint8_t *)pParams);
 			break;
 
 		case RESPOND_MOTION_STOP:
 			// 停止反馈: 0x06, 无数据
-			SaveRespondFrame(0x06, NULL, 0);
+			SendMotionStopRespond(0x06);
 			break;
 
 		case RESPOND_BIN_MOTION_FINISH:
-			SendBinMotionFinish(*(uint8_t *)pParams);
+			SendBinMotionFinishRespond(0x08, *(uint8_t *)pParams);
 			break;
 
 		case RESPOND_BIN_MOTION_STOP:
-			SendBinMotionStop();
+			SendBinMotionStopRespond(0x0A);
 			break;
 
 		case RESPOND_LIGHT_ON:
-			SendLightOn(*(uint8_t *)pParams);
+			SendLightOnRespond(0x0C, *(uint8_t *)pParams);
 			break;
 
 		case RESPOND_LIGHT_OFF:
-			SendLightOff();
+			SendLightOffRespond(0x0E, *(uint8_t *)pParams);
 			break;
 
 		case RESPOND_SAVE_IP:
@@ -892,6 +1087,31 @@ static void ParseNetworkLightData(SerialInfo *pInfoWrite, const uint8_t *pFrame)
 }
 
 
+// 脱机运动 / 脱机料仓(0x31 / 0x35)网络版: 索引 1B + 时间 4B(sx10) + 无限 1B
+// 与串口版逐字节一致, 只是取数方式不同(这里 pFrame 已剥掉 55 AA 帧头)
+static void ParseNetworkOfflineMotionData(SerialInfo *pInfoWrite, const uint8_t *pFrame)
+{
+	pInfoWrite->u8MotionIndex = pFrame[2];
+
+	pInfoWrite->fMotionTimeUse = (float)(((uint32_t)pFrame[3] << 24) | ((uint32_t)pFrame[4] << 16) |
+								((uint32_t)pFrame[5] << 8) | (uint32_t)pFrame[6]) / 10.0f;
+
+	pInfoWrite->u8InfiniteTime = pFrame[7];
+}
+
+
+// 脱机开光源(0x39)网络版: 索引 1B + 保持时间 4B(sx10) + 无限 1B
+static void ParseNetworkOfflineLightData(SerialInfo *pInfoWrite, const uint8_t *pFrame)
+{
+	pInfoWrite->u8LightIndex = pFrame[2];
+
+	pInfoWrite->u32LightKeepTime = ((uint32_t)pFrame[3] << 24) | ((uint32_t)pFrame[4] << 16) |
+								((uint32_t)pFrame[5] << 8) | (uint32_t)pFrame[6];
+
+	pInfoWrite->u8InfiniteTime = pFrame[7];
+}
+
+
 void SerialHandleNetworkFrame(const uint8_t *pFrame, const uint8_t u8Len)
 {
 	SerialInfo sInfo;
@@ -974,6 +1194,83 @@ void SerialHandleNetworkFrame(const uint8_t *pFrame, const uint8_t u8Len)
 		// 获取固件版本: 数据域 1 字节(固定 0x01), 应答 0x1A 带 3 字节(主/次/修订)
 		case 0x19:
 			sInfo.eInfo = INFO_GET_FW_VERSION;
+			break;
+
+		// 脱机参数保存包(0x51): 数据域 = 索引 + 载荷, 长度不符直接丢弃(与串口路径一致)
+		case 0x51:
+			if ((pFrame[1] < 2u) || (pFrame[1] > (uint8_t)(1u + OFFLINE_PARAMS_PKT_PAYLOAD)))
+			{
+				return;
+			}
+			sInfo.eInfo = INFO_OFFLINE_SAVE;
+			sInfo.u8OfflineIndex = pFrame[2];
+			sInfo.u8OfflineLen = (uint8_t)(pFrame[1] - 1u);
+			memcpy(sInfo.u8OfflineData, &pFrame[3], sInfo.u8OfflineLen);
+			break;
+
+		// 脱机参数读取请求(0x53): 数据域 1 字节 = 包索引
+		case 0x53:
+			if (pFrame[1] != 1u)
+			{
+				return;
+			}
+			sInfo.eInfo = INFO_OFFLINE_READ;
+			sInfo.u8OfflineIndex = pFrame[2];
+			break;
+
+		// ============ 脱机执行指令(2026-11-29 三十次, 协议第 11/12/13 节) ============
+		// 与串口路径完全对称, 长度也必须精确相等(理由见串口侧注释)
+
+		case 0x31:
+			if (pFrame[1] != 6u)
+			{
+				return;
+			}
+			sInfo.eInfo = INFO_OFFLINE_MOTION;
+			ParseNetworkOfflineMotionData(&sInfo, pFrame);
+			break;
+
+		case 0x33:
+			if (pFrame[1] != 0u)
+			{
+				return;
+			}
+			sInfo.eInfo = INFO_OFFLINE_STOP_MOTION;
+			break;
+
+		case 0x35:
+			if (pFrame[1] != 6u)
+			{
+				return;
+			}
+			sInfo.eInfo = INFO_OFFLINE_BIN_MOTION;
+			ParseNetworkOfflineMotionData(&sInfo, pFrame);
+			break;
+
+		case 0x37:
+			if (pFrame[1] != 0u)
+			{
+				return;
+			}
+			sInfo.eInfo = INFO_OFFLINE_STOP_BIN;
+			break;
+
+		case 0x39:
+			if (pFrame[1] != 6u)
+			{
+				return;
+			}
+			sInfo.eInfo = INFO_OFFLINE_LIGHT_ON;
+			ParseNetworkOfflineLightData(&sInfo, pFrame);
+			break;
+
+		case 0x3B:
+			if (pFrame[1] != 1u)
+			{
+				return;
+			}
+			sInfo.eInfo = INFO_OFFLINE_LIGHT_OFF;
+			sInfo.u8LightIndex = pFrame[2];
 			break;
 
 		// 保存固件参数: 数据域固定 49 字节, 长度不符直接丢弃(与串口路径一致)

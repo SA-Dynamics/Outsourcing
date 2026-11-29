@@ -64,6 +64,15 @@ public slots:
     // 结果通过 sigGetFirmwareVersionResult 回传(空串 = 超时/旧固件不支持)
     void SendGetFirmwareVersionCommand(void);
 
+    // ---- 脱机控制参数(2026-11-29 二十九次, 协议第 14/15 节) ----
+    // 整包 274 字节, 超过下位机单帧 64 字节的上限, 所以拆成 6 个 52 字节的包,
+    // 由引擎逐包投递: 收到上一包的应答才发下一包, 一次只有一个包在飞。
+    // 这样串口/网口的应答队列天然对齐, 不需要额外的窗口/重传逻辑。
+    // 整包必须由调用方(ControlPanel::ExportControlParamsBlob)组好,
+    // 引擎不碰参数语义, 只负责切包、串包、超时。
+    void SendOfflineSaveStart(const QByteArray &qbtBlob);
+    void SendOfflineReadStart(void);
+
     // 线程收尾: 在对象所属线程内停止全部定时器并关闭底层通道
     // 由 QThread::finished 直接触发(同线程直连执行), 避免跨线程 killTimer 警告
     void Shutdown(void);
@@ -102,6 +111,18 @@ signals:
     // 获取固件版本结果: "主.次.修订"(如 "0.1.0");
     // 空串 = 应答超时或下位机没实现 0x19(旧固件), 界面显示 "--"
     void sigGetFirmwareVersionResult(const QString &qstrVersion);
+
+    // 脱机参数保存结果(0x51/0x52):
+    //   iResult    1=下位机写入 Flash 成功, 0=下位机回失败, -1=应答超时
+    //   iTotalPkts 本次一共要发几包(当前 6)
+    //   iDonePkts  已完成(已应答)的包数, 用来告诉用户卡在第几包
+    void sigOfflineSaveResult(const int &iResult, const int &iTotalPkts, const int &iDonePkts);
+
+    // 脱机参数读取结果(0x53/0x54):
+    //   iResult  1=读回整包, 0=下位机回失败(索引越界等), -1=应答超时
+    //   qbtBlob  读回的整包(274 字节, 含头部时间戳与结尾校验); 失败时为空
+    // 校验和不在引擎里做: 整包格式属于界面层, 由 ControlPanel 验
+    void sigOfflineReadResult(const int &iResult, const QByteArray &qbtBlob);
 
 protected:
     // 打开连接(串口/TCP), 成功返回 true, 失败返回 false
@@ -144,7 +165,22 @@ private:
 
     enum class SendCmdType { HeartBeat, MotionCmd, StopMotion,
                              BinMotion, BinStopMotion, LightOn, LightOff, SaveIp, GetIp,
-                             GetVoltage, GetKeyParams, SaveKeyParams, GetFwVersion };
+                             GetVoltage, GetKeyParams, SaveKeyParams, GetFwVersion,
+                             OfflineSave, OfflineRead };
+
+    // 脱机参数事务的当前形态: 同一时刻只允许一次保存或一次读取
+    enum class OfflineXfer { None, Save, Read };
+    OfflineXfer m_eOfflineXfer = OfflineXfer::None;
+    QByteArray m_qbtOfflineBlob;      // Save = 待发整包; Read = 已收整包
+    quint8 m_u8OfflinePktIndex = 0;   // 当前包索引(0 基)
+    quint8 m_u8OfflinePktTotal = 0;   // 本次共几包
+    quint8 m_u8OfflinePktResult = 0xFF;// 最近一包应答结果(0x52 结果 / 0x54 状态)
+    quint8 m_u8OfflinePktRespIndex = 0;// 0x54 回带的包索引, 用来挡住迟到的旧应答
+    QByteArray m_qbtOfflinePktData;   // 0x54 回带的载荷
+    void QueueOfflineSavePacket(void);   // 把当前索引这一包组帧入队
+    void QueueOfflineReadPacket(void);
+    void ResetOfflineTransfer(void);     // 清事务状态(不动队列)
+
 
     struct SendCmdStruct
     {

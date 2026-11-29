@@ -458,6 +458,11 @@
               <FileType>1</FileType>
               <FilePath>..\Application\W5500.c</FilePath>
             </File>
+            <File>
+              <FileName>OfflineControlParameters.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Application\OfflineControlParameters.c</FilePath>
+            </File>
           </Files>
         </Group>
         <Group>

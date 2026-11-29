@@ -141,6 +141,18 @@ public:
     // (主版本 / 次版本 / 修订, 各 1 字节), 应答由 ConnectiveHandle 按命令码 0x1A 匹配
     virtual void GetFirmwareVersionProtocol(QByteArray &qbtCmd)
     { Q_UNUSED(qbtCmd); }
+
+    // 脱机控制参数保存包(0x51/0x52): 整包 274 字节由 ControlPanel 组好并按
+    // 52 字节切片, 这里只负责把"第 u8Index 包"组帧。应答 1 字节(0=成功 1=失败),
+    // 逐包应答、逐包匹配, 由 ConnectiveHandle 的引擎把 6 个包串起来
+    virtual void OfflineSavePacketProtocol(const quint8 u8Index, const QByteArray &qbtChunk,
+                                         QByteArray &qbtCmd)
+    { Q_UNUSED(u8Index); Q_UNUSED(qbtChunk); Q_UNUSED(qbtCmd); }
+
+    // 脱机控制参数读取包(0x53/0x54): 一次读一包, 数据域 1 字节包索引。
+    // 应答是变长的(结果 + 索引 + 载荷), 由引擎按命令码 0x54 匹配
+    virtual void OfflineReadPacketProtocol(const quint8 u8Index, QByteArray &qbtCmd)
+    { Q_UNUSED(u8Index); Q_UNUSED(qbtCmd); }
 };
 
 
