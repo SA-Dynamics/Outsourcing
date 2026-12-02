@@ -24,6 +24,7 @@ SOURCES += \
     generalprotocol.cpp \
     groupmotion.cpp \
     main.cpp \
+    motionkeymap.cpp \
     controlwidget.cpp \
     rs485handle.cpp \
     tcphandle.cpp \
@@ -37,6 +38,7 @@ HEADERS += \
     controlwidget.h \
     generalprotocol.h \
     groupmotion.h \
+    motionkeymap.h \
     rs485handle.h \
     tcphandle.h \
     titlebar.h

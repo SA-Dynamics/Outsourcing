@@ -1,5 +1,7 @@
 #include "groupmotion.h"
 #include "ui_groupmotion.h"
+// 按钮映射表(2026-12-01): 下拉框里的动作叫法与主界面按钮用同一份来源
+#include "motionkeymap.h"
 
 #include <QComboBox>
 #include <QDoubleSpinBox>
@@ -8,6 +10,8 @@ namespace
 {
     // 下拉框里的动作类型顺序: 上下左右聚拢振散翻面水平居中垂直居中, 最后是"停止"
     // iMotion 存 MotionIndex 的整数值; "停止"用 GroupMotion::MOTION_STOP(-1) 区分
+    // pText 只是出厂叫法/兜底: 真正显示的文字由 MotionKeyMap 按动作给(见 InitComboBoxes),
+    // 所以这里改成"上/下/左/右"也不会影响现场看到的叫法
     struct MotionItem
     {
         const char *pText;
@@ -86,7 +90,20 @@ void GroupMotion::InitComboBoxes(void)
     {
         for (const MotionItem &Item : s_aMotionItems)
         {
-            AddMotionItem(pCombo, QString::fromUtf8(Item.pText), Item.iMotion);
+            QString qstrText = QString::fromUtf8(Item.pText);
+
+            // 叫法跟着主界面按钮走(2026-12-01 按钮映射): 下拉框里选的是"动作",
+            // 现场看到的名字必须和按钮上的 tooltip 一致, 否则同一个动作两套说法。
+            // "停止"不是动作类型(MOTION_STOP), 保持原文。
+            // itemData 存的一直是 MotionIndex 整数值, 所以改名不影响已存的 ini/整包
+            if (Item.iMotion != GroupMotion::MOTION_STOP)
+            {
+                qstrText = MotionKeyMap::getInstance().DisplayName(
+                    static_cast<GeneralMotion::MotionParams::MotionIndex>(Item.iMotion),
+                    qstrText);
+            }
+
+            AddMotionItem(pCombo, qstrText, Item.iMotion);
         }
     }
 

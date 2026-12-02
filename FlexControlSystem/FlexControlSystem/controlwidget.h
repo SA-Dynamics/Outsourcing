@@ -46,6 +46,21 @@ public:
     // 传空串按 "--" 显示 —— 断连、应答超时、或下位机是没实现 0x19 的旧固件都走这条。
     void SetFirmwareVersion(const QString &qstrVersion);
 
+    // ---- 系统状态(右下角第二行的三态灯)对外的两个口子(2026-12-01 三十二次) ----
+    // 现在唯一的异常源是心跳丢失(窗口内部自己报)。以后接新的异常检测手段(超温、
+    // 通信 CRC 连续错误、下位机故障码、料仓缺料……)时, 只要:
+    //   ① 在这里加一位; ② 检测到的地方调 RaiseSystemFault(那一位);
+    // 灯的计算/优先级/文案全在内部一处完成, 调用方不用关心"现在该点哪个颜色"。
+    // 多个异常是**或**的关系: 任意一位置位就是红。
+    enum SystemFault : quint32
+    {
+        SystemFaultNone          = 0u,
+        SystemFaultHeartBeatLost = 1u << 0    // 心跳丢失
+    };
+
+    void RaiseSystemFault(const quint32 u32Fault);   // 置位(或)并立即刷新
+    void ClearSystemFaults(void);                   // 清全部位并立即刷新
+
 protected:
     // 关闭窗口(点 X / Alt+F4 / 任务栏关闭)统一在这里做退出确认:
     // 连接中退出会断开下位机通信, 动作执行中退出则下位机仍按原指令跑完,
@@ -164,7 +179,7 @@ private:
     // 上下各一个 Expanding 弹簧让这一行在卡片里垂直居中(.ui 本身不动)。
     enum StatusLampIndex
     {
-        StatusLampConnect = 0,   // 连接: TCP/串口 心跳正常=绿; 未连接 或 心跳丢失=灰
+        StatusLampConnect = 0,   // 连接: 链路建立=绿; 未连接(含心跳丢失后拆链)=灰
         StatusLampMotion,        // 振动盘运动: 任一运动(单条/G1/G2/交替序列)执行中=绿
         StatusLampBin,           // 料仓运动: 运动中=绿; 空闲=灰
         StatusLampCount
@@ -176,6 +191,23 @@ private:
     QLabel *m_pLabelFirmwareVersion = nullptr;          // 固件版本号(暂为 "--")
     void BuildStatusLamps(void);                        // 构造期一次性把这一行建出来
     void SetStatusLamp(const int iIndex, const bool bOn);   // 换图 + 刷新 tooltip
+
+    // ---- 第二行「系统状态」: 灰 / 绿 / 红 三态(2026-12-01 三十二次) ----
+    // 语义只有一句: 没连上=灰, 连上且没异常=绿, 只要有一个异常=红。
+    // 异常用"位"表示并按**或**合成(m_u32SystemFaults), 位的定义与上报接口在类首
+    // public 区(SystemFault / RaiseSystemFault / ClearSystemFaults) —— 以后加新异常
+    // 只加位和上报点, 灯的判定逻辑不用动。
+    //
+    // 为什么异常要"锁存"到下次连接成功(而不是跟着链路一起回灰):
+    //   当前唯一的异常"心跳丢失"会立刻把链路拆掉, 若红点也随链路回灰, 红色只会在
+    //   错误弹窗那几秒里闪一下, 事后没人知道刚才断的原因是异常。所以:
+    //   连接成功 → 清异常转绿; 用户主动断开 → 清异常转灰; 异常断链 → 红点留着。
+    QLabel *m_pLampSystem = nullptr;            // 三态圆点
+    QLabel *m_pLabelSystemState = nullptr;      // 灯后面的短文案(未连接/正常/异常)
+    QPixmap m_pmStatusAlarm;                    // 红点(status_alarm_*)
+    quint32 m_u32SystemFaults = SystemFaultNone;    // 异常位, 或运算合成
+    bool m_bLinkConnected = false;              // 只看"链路是否建立", 不看心跳
+    void RefreshSystemStateLamp(void);          // 唯一的灯/文案刷新点
 
     void ApplyConfiguration(const bool bSave);
     void SetConnectSlot(const bool bSet);

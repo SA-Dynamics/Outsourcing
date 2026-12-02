@@ -288,9 +288,11 @@ bool ValidateUdpIpRespond(const QByteArray &qbtFrame, QString &qstrIp)
 // 名字与两种状态的说明文字, 顺序必须与 ControlWidget::StatusLampIndex 一致
 // (连接 / 振动盘运动 / 料仓运动)。BuildStatusLamps 建灯、SetStatusLamp 换 tooltip
 // 都读这一份, 免得"标签写一处、提示写另一处"改漏。中文经 QString::fromUtf8 转换。
+// 2026-12-01 三十二次: "连接"这一盏不再背"心跳丢失"的解释 —— 心跳异常现在由第二行
+// 「系统状态」用红点表达, 两个灯各说各的事, 免得同一件事在一张卡片上出现两遍。
 const char *const kpstrStatusNames[3] = {"连接", "振动盘运动", "料仓运动"};
-const char *const kpstrStatusTipOn[3] = {"连接正常（心跳正常）", "振动盘运动中", "料仓运动中"};
-const char *const kpstrStatusTipOff[3] = {"未连接或心跳丢失", "振动盘空闲", "料仓空闲"};
+const char *const kpstrStatusTipOn[3] = {"已连接（链路建立）", "振动盘运动中", "料仓运动中"};
+const char *const kpstrStatusTipOff[3] = {"未连接", "振动盘空闲", "料仓空闲"};
 
 // 软件版本号: 界面「状态」卡片里显示。发布时与安装包一起改, 目前这里是唯一来源
 // (FlexControlSystem.pro 里没有 VERSION 字段, 别指望 qmake 自动带版本)。
@@ -453,9 +455,13 @@ ControlWidget::~ControlWidget()
 }
 
 
-// ==================== 右下角"状态"卡片: 一行状态 + 两个版本号 ====================
-// 整张卡片只有一行:
+// ==================== 右下角"状态"卡片: 一行状态 + 一行系统状态 + 两个版本号 ====================
+// 第一行:
 //   电压(V) [12.3]  ● 连接  ● 振动盘运动  ● 料仓运动  软件版本 0.1.0  固件版本 --
+// 第二行(2026-12-01 三十二次, 客户要求"异常要能一眼看见"):
+//   ● 系统状态 正常|未连接|异常
+//   第一行是"各路现在在干什么", 第二行是"整机健康不健康", 三态由 RefreshSystemStateLamp
+//   一处算出(灰=未连接 / 绿=连上且无异常 / 红=任一异常位置位)。
 //
 // 为什么建在 cpp 而不是 .ui:
 //   用户的 .ui 会被 Qt Designer 重存(它还会顺手合并掉"空容器"), 在 .ui 里加这些
@@ -476,11 +482,13 @@ void ControlWidget::BuildStatusLamps(void)
     // 直接把 96 缩成 24 的位图再贴, 150%/200% 缩放下边缘会糊(与光源灯同一套做法)
     m_pmStatusOff = QPixmap(QStringLiteral(":/icons/status_off_96.png"));
     m_pmStatusOn  = QPixmap(QStringLiteral(":/icons/status_on_96.png"));
+    m_pmStatusAlarm = QPixmap(QStringLiteral(":/icons/status_alarm_96.png"));
     if (!m_pmStatusOff.isNull() && m_pmStatusOff.width() > kDotSize)
     {
         const qreal dpr = qreal(m_pmStatusOff.width()) / qreal(kDotSize);
         m_pmStatusOff.setDevicePixelRatio(dpr);
         m_pmStatusOn.setDevicePixelRatio(dpr);
+        m_pmStatusAlarm.setDevicePixelRatio(dpr);
     }
 
     // 名字与 tooltip 的文案在文件头的 kpstrStatus* 三张表里(与 StatusLampIndex 同序)
@@ -552,6 +560,34 @@ void ControlWidget::BuildStatusLamps(void)
         AddCell(pCell);
     }
 
+    // ---- 2.5) 第二行: [圆点 24px] + [系统状态] + [状态短文案] ----
+    // 只有一列(客户要求"第一列放系统状态"), 以后要加"报警计数/最后故障时间"这类
+    // 信息, 往 pSysLayout 里继续 addWidget 就是同一行的第二、第三列, 不用动 .ui。
+    // 末尾一道 Expanding 弹簧把这一列按左对齐钉住: 不加的话 QHBoxLayout 会把
+    // 标签平均摊开, 与第一行"从左边开始排"的观感不一致。
+    QWidget *pSysRow = new QWidget(ui->groupBox_3);
+    pSysRow->setObjectName(QStringLiteral("SystemStateRow"));
+    QHBoxLayout *pSysLayout = new QHBoxLayout(pSysRow);
+    pSysLayout->setContentsMargins(0, 0, 0, 0);
+    pSysLayout->setSpacing(8);
+
+    m_pLampSystem = new QLabel(pSysRow);
+    m_pLampSystem->setObjectName(QStringLiteral("SystemStateLamp"));
+    m_pLampSystem->setFixedSize(kDotSize, kDotSize);
+    m_pLampSystem->setAlignment(Qt::AlignCenter);
+    m_pLampSystem->setPixmap(m_pmStatusOff);
+    pSysLayout->addWidget(m_pLampSystem, 0, Qt::AlignVCenter);
+
+    QLabel *pSysName = new QLabel(QStringLiteral("系统状态"), pSysRow);
+    pSysName->setObjectName(QStringLiteral("SystemStateName"));
+    pSysLayout->addWidget(pSysName, 0, Qt::AlignVCenter);
+
+    m_pLabelSystemState = new QLabel(pSysRow);
+    m_pLabelSystemState->setObjectName(QStringLiteral("SystemStateText"));
+    m_pLabelSystemState->setMinimumWidth(56);   // 给"未连接"/"正常"/"异常"留位置, 切换时不左右跳
+    pSysLayout->addWidget(m_pLabelSystemState, 0, Qt::AlignVCenter);
+    pSysLayout->addStretch(1);
+
     // ---- 3) 两个版本号: 静态信息, 没有"亮/灭"语义, 所以不带圆点 ----
     // 固件版本要等协议定了才有值, 先占 "--"; 将来收到固件版本帧调
     // SetFirmwareVersion() 一行就能刷, 不用动布局。值列按 "00.00.00" 的宽度留位置,
@@ -593,16 +629,19 @@ void ControlWidget::BuildStatusLamps(void)
         AddCell(pCell);
     }
 
-    // ---- 4) 纵向: [弹簧] [这一行] [弹簧] ----
+    // ---- 4) 纵向: [弹簧] [第一行] [系统状态行] [弹簧] ----
     // 同一行里的「连接方式」卡有 174 高, 这张卡会被拉着等高; 上下弹簧让内容垂直居中,
     // 不然内容会贴着卡片顶上(默认 Alignment 是顶对齐)。
+    // 行号是硬编码的: pRow 在 1, 系统状态行在 2, 上面 0 与下面 3 是两道弹簧 ——
+    // 加第三行时记得把弹簧从 3 挪到 4, 并把 setRowStretch 一起改。
     ui->gridLayout_18->addItem(new QSpacerItem(0, 0, QSizePolicy::Minimum,
                                                QSizePolicy::Expanding), 0, 0);
     ui->gridLayout_18->addWidget(pRow, 1, 0);
+    ui->gridLayout_18->addWidget(pSysRow, 2, 0);
     ui->gridLayout_18->addItem(new QSpacerItem(0, 0, QSizePolicy::Minimum,
-                                               QSizePolicy::Expanding), 2, 0);
+                                               QSizePolicy::Expanding), 3, 0);
     ui->gridLayout_18->setRowStretch(0, 1);
-    ui->gridLayout_18->setRowStretch(2, 1);
+    ui->gridLayout_18->setRowStretch(3, 1);
 
     // ---- 5) 横向: 让这张卡吃下右侧全部富余宽度 ----
     // 原来 gridLayout 的 col1 是一道 Expanding 空占位(实测 291px), col2 的状态卡
@@ -622,6 +661,9 @@ void ControlWidget::BuildStatusLamps(void)
     {
         SetStatusLamp(i32Index, false);
     }
+
+    // 系统状态行: 初始"未连接"灰点(构造期还没连, 异常位也是 0)
+    RefreshSystemStateLamp();
 }
 
 
@@ -659,6 +701,105 @@ void ControlWidget::SetStatusLamp(const int iIndex, const bool bOn)
                                                     : kpstrStatusTipOff[iClamped])));
     }
 }
+
+
+// ==================== 第二行「系统状态」: 灰 / 绿 / 红 ====================
+// 唯一的算灯处。优先级: 有异常 → 红(不管链路在不在); 否则 已连接 → 绿; 否则 → 灰。
+//
+// 异常位与中文名的对照表放在函数里(而不是文件作用域): SystemFault 是私有枚举,
+// 文件作用域的静态表会被判"访问private", 放进成员函数就天然有访问权。
+void ControlWidget::RefreshSystemStateLamp(void)
+{
+    if ((m_pLampSystem == nullptr) || (m_pLabelSystemState == nullptr))
+    {
+        return;
+    }
+
+    // 加新异常时这里补一行, 上面的 if 不用动 —— 判断永远是
+    // "m_u32SystemFaults != 0", 这样以后加多少个异常都不会漏掉某一个。
+    struct FaultName
+    {
+        quint32 u32Bit;
+        const char *pstrName;
+    };
+    static const FaultName s_aFaultNames[] = {
+        {SystemFaultHeartBeatLost, "心跳丢失"},
+        // {SystemFaultXxx, "……"},     ← 新异常加在这里
+    };
+
+    if (m_u32SystemFaults != SystemFaultNone)
+    {
+        // 红: 把所有已置位的异常名拼进 tooltip —— 现场看一眼就知道"红的是哪一条",
+        // 而不是只知道"整体不正常", 再去翻日志猜。
+        QStringList lstFaults;
+        for (const FaultName &sItem : s_aFaultNames)
+        {
+            if ((m_u32SystemFaults & sItem.u32Bit) != 0u)
+            {
+                lstFaults.append(QString::fromUtf8(sItem.pstrName));
+            }
+        }
+        // 位表里没登记的新位(只加了位、忘了补名字)也不能"红得没理由", 兜一句
+        if (lstFaults.isEmpty())
+        {
+            lstFaults.append(QStringLiteral("未登记异常"));
+        }
+
+        m_pLampSystem->setPixmap(m_pmStatusAlarm);
+        m_pLabelSystemState->setText(QStringLiteral("异常"));
+        QString qstrTip = QStringLiteral("系统状态：异常 — %1").arg(
+                    lstFaults.join(QStringLiteral("、")));
+        if (!m_bLinkConnected)
+        {
+            // 说明这条异常是"上一轮的", 免得用户以为现在还连着却出了问题
+            qstrTip += QStringLiteral("（链路已断开，下次连接成功后复位）");
+        }
+        m_pLampSystem->setToolTip(qstrTip);
+        m_pLabelSystemState->setToolTip(qstrTip);
+        return;
+    }
+
+    if (m_bLinkConnected)
+    {
+        m_pLampSystem->setPixmap(m_pmStatusOn);
+        m_pLabelSystemState->setText(QStringLiteral("正常"));
+        m_pLampSystem->setToolTip(QStringLiteral("系统状态：正常（已连接，无异常）"));
+    }
+    else
+    {
+        m_pLampSystem->setPixmap(m_pmStatusOff);
+        m_pLabelSystemState->setText(QStringLiteral("未连接"));
+        m_pLampSystem->setToolTip(QStringLiteral("系统状态：未连接"));
+    }
+    m_pLabelSystemState->setToolTip(m_pLampSystem->toolTip());
+}
+
+
+// 置位一位异常(或运算)并刷新。返回前一定刷新, 调用方不用自己再点一次灯。
+void ControlWidget::RaiseSystemFault(const quint32 u32Fault)
+{
+    if (u32Fault == SystemFaultNone)
+    {
+        return;
+    }
+
+    const quint32 u32Before = m_u32SystemFaults;
+    m_u32SystemFaults |= u32Fault;
+    if (m_u32SystemFaults != u32Before)
+    {
+        qDebug() << "system fault raised, mask =" << m_u32SystemFaults;
+    }
+    RefreshSystemStateLamp();
+}
+
+
+// 清全部异常位并刷新(连接成功 / 用户主动断开 两条路调用)
+void ControlWidget::ClearSystemFaults(void)
+{
+    m_u32SystemFaults = SystemFaultNone;
+    RefreshSystemStateLamp();
+}
+
 
 
 // 铺满屏幕可用区(不含任务栏)。原来 main.cpp 直接调 showMaximized(), 但窗口
@@ -818,6 +959,11 @@ void ControlWidget::OnConnectiveState(const bool &bState)
 
         // 连接状态灯: 链路已建立且心跳在跑 → 绿点(TCP / 串口 走的是同一条路径)
         SetStatusLamp(StatusLampConnect, true);
+
+        // 系统状态行: 新链路 = 新一轮, 先把上一轮锁存的异常清掉, 无异常则直接转绿。
+        // 顺序不能反: 先置"已连接"再清位, 否则清位那一下会先刷出一个灰点。
+        m_bLinkConnected = true;
+        ClearSystemFaults();
     }
     else
     {
@@ -854,6 +1000,12 @@ void ControlWidget::CloseConnection(void)
     // 连接状态灯: 主动断开 / 连接失败 / 心跳丢失 / 退出 全部汇到这里 → 灰点。
     // 放在最前面是因为下面紧接着就要销毁通信对象, 越早把"已断开"显出来越不会误读。
     SetStatusLamp(StatusLampConnect, false);
+
+    // 系统状态行: 这里只降"链路在否", 异常位**不清**(见头文件 SystemFault 的注释):
+    // 心跳丢失会先把链路拆掉, 若在这里一并清位, 红点就只剩弹窗期间一闪, 事后无迹可查。
+    // 主动断开的两条路(on_pbTCPDisconnect/on_pbRS485Disconnect)在进来之前自己清位。
+    m_bLinkConnected = false;
+    RefreshSystemStateLamp();
 
     // 断连时在飞的指令不会再有完成帧(下面 disconnect() 还会把信号全掐掉),
     // 控制面板的运动锁必须在这里复位, 否则重连后运动类型按钮/开始按钮一直停在禁用态
@@ -1053,6 +1205,11 @@ void ControlWidget::OnConnectiveUnnormal(const QString &qstrName)
 {
     if (qstrName == "HeartBeat")
     {
+        // 先置异常位(→ 第二行立刻变红)再弹框: 弹框是模态的, 会跑事件循环,
+        // 红点能在错误框背后先亮起来; 关框后 CloseConnection 只降"已连接", 异常位保留,
+        // 于是"这条链路是异常断的"这件事一直看得见, 直到下次连接成功。
+        RaiseSystemFault(SystemFaultHeartBeatLost);
+
         QMessageBox::critical(this, "错误", "心跳检测丢失");
         CloseConnection();
 
@@ -1129,6 +1286,9 @@ void ControlWidget::on_pbTCPDisconnect_clicked()
 {
     if (m_ConnectiveHandler && (m_eConnectObject == ConnectObject::ObjectTCP))
     {
+        // 用户主动断开: 他知道自己在干什么, 锁存的异常一并复位(→ 灯回"未连接"的灰),
+        // 具体刷新在 CloseConnection 里统一做, 这里只清位, 不单独刷一次(免得闪一下绿)
+        m_u32SystemFaults = SystemFaultNone;
         CloseConnection();
 
         ui->pbTCPConnect->setEnabled(true);
@@ -1169,6 +1329,8 @@ void ControlWidget::on_pbRS485Disconnect_clicked()
     // 断开485连接
     if (m_ConnectiveHandler && (m_eConnectObject == ConnectObject::Object485))
     {
+        // 主动断开: 同 TCP 那条路, 锁存异常先清掉再断(刷新由 CloseConnection 统一做)
+        m_u32SystemFaults = SystemFaultNone;
         CloseConnection();
 
         ui->pbRS485Connect->setEnabled(true);
@@ -1466,6 +1628,7 @@ void ControlWidget::OnSaveIpResult(const int &iResult)
          * 主动断开: 下位机 0.5s 后复位重启, 若不断开, 这段时间会先触发
          * "心跳丢失"再弹错误框, 与本操作的结果提示叠在一起, 干扰判断。
          */
+        m_u32SystemFaults = SystemFaultNone;   // 这条也是"用户主动断开", 异常锁存一并复位
         CloseConnection();
         ui->pbTCPConnect->setEnabled(true);
         ui->pbTCPDisconnect->setEnabled(false);

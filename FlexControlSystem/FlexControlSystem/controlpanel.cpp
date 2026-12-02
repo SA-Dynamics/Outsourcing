@@ -1,12 +1,15 @@
 #include "controlpanel.h"
 #include "ui_controlpanel.h"
 #include "groupmotion.h"
+// 按钮映射表(2026-12-01): 界面槽位 → 动作键 + 现场叫法 + 图标, 见 motionkeymap.h
+#include "motionkeymap.h"
 #include <QDebug>
 #include <QFile>
 #include <QSettings>
 #include <QSignalBlocker>
 #include <QVBoxLayout>
 #include <QHBoxLayout>
+#include <QMap>
 #include <QTabWidget>
 #include <QAbstractSpinBox>
 #include <QSlider>
@@ -332,7 +335,7 @@ ControlPanel::ControlPanel(QWidget *parent, const bool bFlatRun) :
         ui->verticalSpacer->changeSize(0, 0, QSizePolicy::Minimum, QSizePolicy::Expanding);
     }
 
-    // ---- 运动页 11 个方向/动作键: 圆角正方形 + 绿色单色图标（2026-11-24 需求）----
+    // ---- 运动页 9 个方向/动作键: 圆角正方形 + 绿色单色图标（2026-11-24 需求）----
     // "发送运动"/"停止" 是操作按钮，不在此列，保持矩形与文字。
     //
     // 尺寸只能写在代码里：.ui 里逐个设 minimumSize+maximumSize 要写 22 个属性块，
@@ -340,37 +343,71 @@ ControlPanel::ControlPanel(QWidget *parent, const bool bFlatRun) :
     // 宽矩形，必须同时把富余宽度让给第 3 列（horizontalSpacer_9 所在列），
     // 否则按钮固定成方块后会被居中留缝，看着反而更散。
     // 圆角与内边距在 style/app.qss 的 QPushButton#pbUp ... 规则里（样式归样式表）。
+    //
+    // 2026-12-01 按钮映射: "这个键叫什么、按下去跑哪个动作"改由 MotionKeyMap 决定
+    // （exe 同级的 MotionKeyMap.ini，缺文件就是出厂映射 上/下/左/右/聚拢/水平居中/
+    //  垂直居中/振散/翻面）。这里只负责把映射落到控件与参数表上：
+    //   · 图标 = 映射里的 qstrIcon（缺省沿用槽位原图标），换叫法不必重新导素材；
+    //   · tooltip / 辅助名称 = 现场叫法（原先取 .ui 里的中文标题）；
+    //   · m_lstMotionButtons 的 qstrName 仍是动作键（MotionRight…）——
+    //     参数分组 [MotionXxx]、协议索引、脱机整包顺序、聚拢找 H/V、G1G2 找按钮
+    //     全都以动作为准，所以下游一行都不用改。
     {
-        // .ui 里的中文标题保留着当"素材说明"(Designer 里还看得懂),
-        // 运行时清空换成图标 + tooltip —— 改图标不必进 Designer 重新摆控件。
-        const QList<QPair<QPushButton *, QString>> lstIconKeys = {
-            {ui->pbUp,        QStringLiteral("up")},
-            {ui->pbDown,      QStringLiteral("down")},
-            {ui->pbLeft,      QStringLiteral("left")},
-            {ui->pbRight,     QStringLiteral("right")},
-            {ui->pbGather,    QStringLiteral("gather")},
-            {ui->pbHCentered, QStringLiteral("hcentered")},
-            {ui->pbVCentered, QStringLiteral("vcentered")},
-            {ui->pbDisperse,  QStringLiteral("disperse")},
-            {ui->pbG1,        QStringLiteral("g1")},
-            {ui->pbG2,        QStringLiteral("g2")},
-            {ui->pbFlip,      QStringLiteral("flip")}};
+        const QList<QPushButton *> lstSlots = {
+            ui->pbUp,      ui->pbDown,   ui->pbLeft,     ui->pbRight,   ui->pbGather,
+            ui->pbHCentered, ui->pbVCentered, ui->pbDisperse, ui->pbFlip};
 
-        for (const QPair<QPushButton *, QString> &sPair : lstIconKeys)
+        // 界面槽位 → 控件(objectName 就是 .ui 里的控件名，映射文件按它定位)
+        QMap<QString, QPushButton *> mapSlots;
+        for (QPushButton *pKey : lstSlots)
         {
-            QPushButton *pKey = sPair.first;
-
-            // 64×64 方块 + 32px 图标: 图标占一半, 车间里 1m 外也认得出;
+            // 64×64 方块 + 36px 图标: 图标占一半，车间里 1m 外也认得出;
             // 64 是"卡片不被顶高、整页不出滚动条"的上限(试过 68, 出滚动条)。
             pKey->setFixedSize(64, 64);
-            pKey->setIcon(MakeMotionIcon(sPair.second));
             pKey->setIconSize(QSize(36, 36));
+            mapSlots.insert(pKey->objectName(), pKey);
+        }
 
-            // 文字转 tooltip: 必须先取 text 再清空
+        m_lstMotionButtons.clear();
+
+        for (const MotionKeyMap::Binding &sBinding : MotionKeyMap::getInstance().Bindings())
+        {
+            QPushButton *pKey = mapSlots.value(sBinding.qstrButton);
+
+            if (pKey == nullptr)
+            {
+                // 映射里写了本版界面没有的槽位(换了界面 / 旧文件)，Load 时已经警告过
+                continue;
+            }
+
+            pKey->setIcon(MakeMotionIcon(sBinding.qstrIcon));
+
+            // 文字转 tooltip: .ui 里的中文标题只是"素材说明"(Designer 里还看得懂)，
+            // 运行时一律用映射里的现场叫法。必须先取 text 再清空 —— 顺序反了拿到空串
+            pKey->setToolTip(sBinding.qstrName);
+            pKey->setAccessibleName(sBinding.qstrName);
+            pKey->setText(QString());
+
+            m_lstMotionButtons.append({pKey, sBinding.qstrMotion, sBinding.eMotion, {}});
+        }
+
+        // G1 / G2 不是"动作键"(点它跑的是表单里那 8 步序列)，所以不参与映射:
+        // 尺寸/图标/文字的处理与运动键一致，图标固定 g1/g2、tooltip 固定 "G1"/"G2"
+        QPushButton *const apGroupKeys[2] = {ui->pbG1, ui->pbG2};
+        const QString astrGroupIcons[2] = {QStringLiteral("g1"), QStringLiteral("g2")};
+
+        for (int i32Group = 0; i32Group < 2; i32Group++)
+        {
+            QPushButton *pKey = apGroupKeys[i32Group];
+
+            pKey->setFixedSize(64, 64);
+            pKey->setIcon(MakeMotionIcon(astrGroupIcons[i32Group]));
+            pKey->setIconSize(QSize(36, 36));
             pKey->setToolTip(pKey->text());
             pKey->setAccessibleName(pKey->text());
             pKey->setText(QString());
         }
+
         // "发送运动/停止" 不是方块, 但固定成 56 的方块后, 网格会把富余宽度
         // 全塞给它们所在列, 两个按钮会被拉成通栏长条(2026-11-24 实测)。
         // 定宽 + 第 3 列吃掉余量, 恢复"键区在左、操作键在右"的版式。
@@ -427,19 +464,10 @@ ControlPanel::ControlPanel(QWidget *parent, const bool bFlatRun) :
     m_pProtocol = &GeneralProtocol::getInstance();
 
 
-    // 按钮集合
-    m_lstMotionButtons =
-    {
-        {ui->pbUp, "MotionUp", GeneralMotion::MotionParams::MotionIndex::MotionUp, {}},
-        {ui->pbDown, "MotionDown", GeneralMotion::MotionParams::MotionIndex::MotionDown, {}},
-        {ui->pbLeft, "MotionLeft", GeneralMotion::MotionParams::MotionIndex::MotionLeft, {}},
-        {ui->pbRight, "MotionRight", GeneralMotion::MotionParams::MotionIndex::MotionRight, {}},
-        {ui->pbGather, "MotionGather", GeneralMotion::MotionParams::MotionIndex::MotionGather, {}},
-        {ui->pbHCentered, "MotionHCentered", GeneralMotion::MotionParams::MotionIndex::MotionHCentered, {}},
-        {ui->pbVCentered, "MotionVCentered", GeneralMotion::MotionParams::MotionIndex::MotionVCentered, {}},
-        {ui->pbDisperse, "MotionDisperse", GeneralMotion::MotionParams::MotionIndex::MotionDisperse, {}},
-        {ui->pbFlip, "MotionFlip", GeneralMotion::MotionParams::MotionIndex::MotionFlip, {}},   
-    };
+    // 按钮集合已在上面的"按钮映射"块里生成(m_lstMotionButtons)：
+    // 槽位顺序固定 pbUp/pbDown/pbLeft/pbRight/pbGather/pbHCentered/pbVCentered/
+    // pbDisperse/pbFlip，而"哪个槽位跑哪个动作"由 MotionKeyMap 决定(eMotion)。
+    // 不要在这里重新硬编码 —— 那等于把映射表架空。
 
     //ui->leAngle->setValidator(new QIntValidator(-90, 90, this));
 

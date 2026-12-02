@@ -1,6 +1,35 @@
 #include "ConnectiveHandle.h"
 #include <QDebug>
+#include <QCoreApplication>
 #include <QDateTime>
+#include <QDir>
+#include <QFile>
+#include <QTextStream>
+
+// ==================== 脱机参数保存的现场抓包(临时诊断, 定完位可删) ====================
+// 现象: 现场保存控制参数稳定报"第 3 包被拒", 换外部电源依旧。
+// 两个头绪都指向"下位机回的 0x52 与上位机以为的那一包对不上":
+//   ① 0x52 的数据域只有 1 字节结果, **不带包索引**, 上位机没法自证这帧是回哪一包的;
+//   ② 引擎 10ms 跑一次(ENGINE_TICK_MS), 若两条 0x52 的间隔跨过一次 tick,
+//      第二条就会把"刚发出的下一包"直接标成已应答 —— 于是上位机抢跑一包,
+//      下位机收到的索引比它自己的 nextIndex 大 1, 正好判包序错、回失败。
+// 所以这里把"每包发出去什么 / 每帧收到什么 / 引擎怎么判的"逐行落盘,
+// 跑一次保存就能看出到底哪一环对不上。
+// 只在保存/读取事务期间写, 每次保存开头清空, 文件很小。
+static void OfflineTrace(const QString &qstrLine)
+{
+    QFile sFile(QDir(QCoreApplication::applicationDirPath())
+                .filePath(QStringLiteral("offline_trace.log")));
+
+    if (!sFile.open(QIODevice::Append | QIODevice::Text))
+    {
+        return;
+    }
+
+    QTextStream sOut(&sFile);
+    sOut << QDateTime::currentDateTime().toString(QStringLiteral("HH:mm:ss.zzz"))
+         << ' ' << qstrLine << '\n';
+}
 
 // 引擎周期 ms
 #define ENGINE_TICK_MS              10
@@ -547,6 +576,14 @@ void ConnectiveHandle::SendOfflineSaveStart(const QByteArray &qbtBlob)
                                               / GeneralProtocolItems::iOFFLINE_PKT_PAYLOAD);
     m_u8OfflinePktResult = 0xFF;
 
+    // 抓包: 每次保存清空日志, 再记一行整包, 便于事后核对每包载荷是否切对
+    QFile::remove(QDir(QCoreApplication::applicationDirPath())
+                  .filePath(QStringLiteral("offline_trace.log")));
+    OfflineTrace(QStringLiteral("== SAVE START blobSize=%1 total=%2 blob=%3")
+                 .arg(qbtBlob.size())
+                 .arg(m_u8OfflinePktTotal)
+                 .arg(QString::fromLatin1(qbtBlob.toHex())));
+
     qDebug() << "offline save: start," << qbtBlob.size() << "bytes,"
              << m_u8OfflinePktTotal << "packets";
 
@@ -600,6 +637,11 @@ void ConnectiveHandle::QueueOfflineSavePacket(void)
 
     m_u8OfflinePktResult = 0xFF;
     m_qmapSendBuffer[SendCmdType::OfflineSave].append(sSendStruct);
+
+    OfflineTrace(QStringLiteral("TX save pkt index=%1 chunkLen=%2 frame=%3")
+                 .arg(m_u8OfflinePktIndex)
+                 .arg(qbtChunk.size())
+                 .arg(QString::fromLatin1(qbtCmd.toHex())));
 }
 
 
@@ -1032,6 +1074,11 @@ void ConnectiveHandle::OnEngineTick(void)
             const int iDone = static_cast<int>(m_u8OfflinePktIndex) + 1;
             const int iTotal = static_cast<int>(m_u8OfflinePktTotal);
 
+            OfflineTrace(QStringLiteral("ACK pkt index=%1(done=%2/%3) result=0x%4 accepted=%5")
+                         .arg(m_u8OfflinePktIndex).arg(iDone).arg(iTotal)
+                         .arg(m_u8OfflinePktResult, 2, 16, QLatin1Char('0'))
+                         .arg(bAccepted ? QStringLiteral("Y") : QStringLiteral("N")));
+
             sOfflineSave.removeFirst();
 
             if (!bAccepted)
@@ -1041,7 +1088,11 @@ void ConnectiveHandle::OnEngineTick(void)
                 // 让用户看到"卡在第几包"比闷头重试有用
                 qDebug() << "offline save: rejected at packet" << iDone << "/" << iTotal;
                 ResetOfflineTransfer();
-                emit sigOfflineSaveResult(0, iTotal, iDone);
+                // 第三个参数是"已完成(已同意)的包数", 界面按它 +1 算失败包号。
+                // 被拒的这一包并没有完成, 所以传 iDone - 1(= 本包索引)。
+                // 2026-12-02: 原来直接传 iDone, 界面再 +1, 把"第 2 包失败"显示成
+                // "第 3 包", 现场据此以为是第三包的问题, 排查方向被带偏了半天。
+                emit sigOfflineSaveResult(0, iTotal, iDone - 1);
             }
             else if (iDone < iTotal)
             {
@@ -1061,6 +1112,8 @@ void ConnectiveHandle::OnEngineTick(void)
             const int iTotal = static_cast<int>(m_u8OfflinePktTotal);
 
             qDebug() << "offline save respond timeout at packet" << iDone << "/" << iTotal;
+            OfflineTrace(QStringLiteral("TIMEOUT save pkt index=%1(done=%2/%3)")
+                         .arg(m_u8OfflinePktIndex).arg(iDone).arg(iTotal));
             sOfflineSave.clear();
             ResetOfflineTransfer();
             emit sigOfflineSaveResult(-1, iTotal, iDone);
@@ -1172,6 +1225,14 @@ void ConnectiveHandle::RecvMessageHandle(void)
     }
 
     const QByteArray qbtFrame = m_qvecRecvBuffer.first();
+
+    // 抓包: 事务期间把收到的每一帧原样记下 —— 重点看有没有"多出来的 0x52",
+    // 以及它到得比上一包的处理还早(那就会把下一包误标成已应答)
+    if (m_eOfflineXfer != OfflineXfer::None)
+    {
+        OfflineTrace(QStringLiteral("RX frame=%1")
+                     .arg(QString::fromLatin1(qbtFrame.toHex())));
+    }
 
     if (!m_qmapSendBuffer[SendCmdType::HeartBeat].isEmpty() &&
         qbtFrame == m_qmapSendBuffer[SendCmdType::HeartBeat].first().qbtRespond)

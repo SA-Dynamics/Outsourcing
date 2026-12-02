@@ -371,7 +371,8 @@ OfflinePktResult OfflineParamsOnSavePacket(const uint8_t u8Index, const uint8_t 
 		s_bAssembleActive = true;
 		s_u16TotalLen     = (uint16_t)OFFLINE_PARAMS_TOTAL_LEN;
 		s_u16RecvLen      = 0u;
-		s_u8NextIndex     = 1u;
+		/* nextIndex 不在这里写: 下面统一按 u8Index + 1 落定, 两处都写就会
+		 * 首包被加两次 —— 那是 2026-12-02 现场"第 2 包必被拒"的根因。 */
 	}
 	else if ((!s_bAssembleActive) || (u8Index != s_u8NextIndex))
 	{
@@ -392,7 +393,11 @@ OfflinePktResult OfflineParamsOnSavePacket(const uint8_t u8Index, const uint8_t 
 	memcpy(&s_au8Block[u16Offset], pData, u8Len);
 
 	s_u16RecvLen = (uint16_t)(u16Offset + u8Len);
-	s_u8NextIndex++;
+	/* 期望的下一包索引 = 本包索引 + 1。用赋值而不是 ++ :
+	 * 首包分支曾经自己写过 nextIndex, 再 ++ 就跳成了 2, 于是索引 1 的包
+	 * 一进来就被判"包序错"(2026-12-02 现场, 表现为保存永远失败在第 2 包)。
+	 * 赋值写法只有这一处决定 nextIndex, 不会再被特例分支污染。 */
+	s_u8NextIndex = (uint8_t)(u8Index + 1u);
 
 	if (s_u16RecvLen < s_u16TotalLen)
 	{
