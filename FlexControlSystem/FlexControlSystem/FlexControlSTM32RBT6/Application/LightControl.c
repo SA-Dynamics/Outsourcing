@@ -147,7 +147,8 @@ static int8_t LightSlotOf(const uint8_t u8Index)
 	return -1;
 }
 
-
+volatile uint32_t u32ReloadValue = 0;
+volatile uint32_t u32CmpValue = 0;
 // 设置某路亮度: 只改比较值, 不动计数器
 // 不调用 PWM_Stop/Base_Stop, 避免影响共用定时器的其他通道(如 TIM3 料仓)。
 static void LightSetDuty(const uint8_t u8Slot, const uint8_t u8Brightness)
@@ -156,6 +157,8 @@ static void LightSetDuty(const uint8_t u8Slot, const uint8_t u8Brightness)
 	uint32_t u32Bright = u8Brightness;
 	uint32_t u32AutoReload = __HAL_TIM_GET_AUTORELOAD(pHardware->pTimer);
 	uint32_t u32Compare;
+	
+	u32ReloadValue = u32AutoReload;
 
 	if (u32Bright > LIGHT_BRIGHTNESS_MAX)
 	{
@@ -169,7 +172,7 @@ static void LightSetDuty(const uint8_t u8Slot, const uint8_t u8Brightness)
 	{
 		u32Compare = 65535U;
 	}
-
+	u32CmpValue = u32Compare;
 	__HAL_TIM_SET_COMPARE(pHardware->pTimer, pHardware->u32Channel, u32Compare);
 }
 

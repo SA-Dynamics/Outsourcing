@@ -420,6 +420,30 @@ ControlPanel::ControlPanel(QWidget *parent, const bool bFlatRun) :
         ui->gridLayout_3->setColumnStretch(3, 1);
     }
 
+    // ---- 「聚拢」参数区那 4 个标签: 跟着映射叫法走(2026-12-03 三十六次) ----
+    // 这几个标签写的是"这组参数属于哪个动作"(运动时间 / 位置调节)，所以取
+    // MotionHCentered / MotionVCentered 的**现场叫法** —— 与主界面按钮 tooltip、
+    // G1/G2 下拉框同源。叫法没配时 DisplayName 回落出厂名(水平居中/垂直居中)。
+    //
+    // 改的是运行时文字，.ui 里那几段中文仍当"素材说明"留着 —— 不为了改几个标签
+    // 就进 Designer 重存 .ui（那个风险前面几条注释已经说过）。
+    //
+    // 四个 label 的 objectName 是 Designer 自动命名的，含义靠这行对照记着：
+    //   label_23 = 水平居中运动时间   label_24 = 垂直居中运动时间
+    //   label_12 = 水平居中位置调节   label_8  = 垂直居中位置调节
+    // 出厂名与新叫法都是 8 个字，换完宽度不变，不会把这一栏挤变形。
+    {
+        const QString qstrH = MotionKeyMap::getInstance().DisplayName(
+            GeneralMotion::MotionParams::MotionIndex::MotionHCentered);
+        const QString qstrV = MotionKeyMap::getInstance().DisplayName(
+            GeneralMotion::MotionParams::MotionIndex::MotionVCentered);
+
+        ui->label_23->setText(qstrH + QStringLiteral("运动时间"));
+        ui->label_24->setText(qstrV + QStringLiteral("运动时间"));
+        ui->label_12->setText(qstrH + QStringLiteral("位置调节"));
+        ui->label_8->setText(qstrV + QStringLiteral("位置调节"));
+    }
+
     ui->dialAngleRegulation->setTracking(true);
 
     // ---- 角度: 转盘隐藏, 改成直接填数字(2026-11-26 二十六次) ----
