@@ -421,6 +421,11 @@
               <FileType>1</FileType>
               <FilePath>..\Application\VariableManager.c</FilePath>
             </File>
+            <File>
+              <FileName>Timer.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Application\Timer.c</FilePath>
+            </File>
           </Files>
         </Group>
       </Groups>

@@ -61,8 +61,9 @@ void main(void)
 	Uart2Init(SCREEN_UART_BAUD);
 
 	/* ---- 3. 变量与界面 ----
-	 * VariableManagerInit 会顺带把初值刷到 VP，
-	 * 界面在上电后立刻显示"待机/无报警"，而不是一片空白。 */
+	 * VariableManagerInit 只初始化 RAM 影子缓存，**不写 VP**。
+	 * 0x15xx 的初值由 DGUS 组态工程负责，C51 上电再覆盖一次会把
+	 * 组态里配好的初值冲掉；当前阶段屏侧对这些地址只读不写。 */
 	VariableManagerInit();
 	DeviceHandlerInit();
 
@@ -83,7 +84,9 @@ void main(void)
 			/* 残帧超时保护：半截帧不能一直挂着，否则通信会假死 */
 			ProtocolTick1ms();
 
-			/* 收帧 -> 处理命令 -> 刷新界面 -> 应答。
+			/* 收帧 -> 从 VP 回读 0x1500-0x1508 -> 应答。
+			 * 当前阶段不解析命令、不改任何 VP，发任意帧都不会改变
+			 * 屏上这几个变量的值，回的就是界面此刻的真实值。
 			 * 没有新帧时这里只做几次判断就返回，开销可忽略。 */
 			DeviceHandlerProcess();
 

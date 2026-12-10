@@ -4,157 +4,161 @@
 #include "VariableManager.h"
 
 /*==============================================================================
- *  DeviceHandler.c  ——  命令处理与应答调度实现
+ *  DeviceHandler.c  ——  请求接收与应答回读
  *
- *  【主从一问一答的责任划分】
- *  这一层是"从机"，任何时候都不主动发数据。只有收到合法请求帧，
- *  才组一帧应答。所以它没有定时器、没有重发逻辑，逻辑非常短。
+ *  【当前阶段的功能边界：只读，不写，不判断命令语义】
  *
- *  相反的，主机(MCU)侧要负责：定时发、超时重发、断线判定。见 MCU 工程。
+ *      收到一帧合法请求  ->  读 VP 0x1500 起 10 个字  ->  挑 5 个槽组应答
+ *
+ *  就这三步，没有别的。
+ *
+ *  - 不解析 0x3500 的内容：既不判断是"启动"还是"停止"，也不存进命令区。
+ *    协议层已经用 CRC 保证了字节完整，命令字的含义属于业务流程，
+ *    流程没定义之前解析它只会引入无意义的副作用。
+ *  - 不写任何 VP：屏侧的 0x15xx 由组态控件自己维护，C51 一旦也去写，
+ *    两个写入者会互相覆盖，表现出来就是"屏幕上莫名其妙有值在跳"。
+ *  - 不做断线判定：心跳超时的阈值要等业务流程定了"多久算掉线"才有意义，
+ *    现在的恒 1 表示"本阶段不判"。
+ *
+ *  这样做的好处：联调时发任意帧，屏上 0x1500-0x1508 的值**不会变**，
+ *  应答里返回的就是屏上此刻真实显示的值。要验证"读的是不是 VP"，
+ *  直接在屏上手动改这几个变量（或用 DGUS 指令 0x82 写），再发一帧，
+ *  应答立刻跟着变 —— 这是最干净的验证方式。
+ *
+ *  【后续接业务流程时怎么加】
+ *  1) 在这里恢复数据项遍历，把命令区写入 VmCmdSet()；
+ *  2) 加回 DeviceHandler 的边沿检测，按命令字调流程状态机；
+ *  3) 流程状态机改的是影子缓存，再由 VmFlushReport() 刷到 VP。
+ *  三步做完整之后，屏侧才是 0x15xx 的唯一写入者，读影子才等价于读 VP。
  *============================================================================*/
 
-/* 连续多久没收到合法帧就判定通信中断（毫秒） */
-#define COMMUNICATION_TIMEOUT_MS    200
-
-/* 上一次收到的命令字，用于"同一条命令只执行一次"的边沿检测 */
-static u16 s_u16LastCmd = COMMAND_NONE;
-
-/* 最近一次收到合法帧的时刻，用于断线判定 */
-static u32 s_u32LastRxTick = 0;
-
-/* 是否已建立过通信（上电后第一次收到帧才算通） */
-static u8  s_bLinkEverUp = 0;
-
 
 /*------------------------------------------------------------------------------
- *  内部：把一个数据项写入命令区影子缓存
+ *  应答要回读的槽位数，以及它在 VP 里占的字数
  *
- *  只接受落在 0x3500-0x350F 的数据项，其它地址一律忽略。
- *  这样做的原因：屏侧没有理由接受 MCU 往任意 VP 地址写数据，
- *  一旦开放就等于放弃了对界面的控制权，一个 bug 就能把界面冲乱。
- *  如果以后确实需要 MCU 直写某些界面变量（比如让 MCU 控制某个图标的显示），
- *  在这里显式加白名单，不要改成"全部接受"。
+ *  【现场按"偶数递增"编址，一项占 4 字节，必须跳着取】
+ *  DGUS 的 VP 按字编址，地址差 1 = 字节差 2。现场约定每个上报项占 4 字节：
+ *      槽 0 -> 0x1500    槽 1 -> 0x1502    槽 2 -> 0x1504
+ *  也就是说 0x1501 / 0x1503 是空着的保留字。
+ *
+ *  所以"读 5 个字再标 5 个地址"是错的 —— 那样第 2 项会读到 0x1501
+ *  （空位，恒 0），而 0x1502 的真值会被当成第 3 项标到 0x1504 上。
+ *  实测表现就是"值整体往后挪了一格"：置 0x1502，读出来跑到 0x1504；
+ *  置 0x1504，读出来跑到 0x1508。这与"数据是 4 字节"完全是两回事。
+ *
+ *  正确做法：一次读回整段 10 个字（0x1500-0x1509），
+ *  第 i 项取字节偏移 i*4 处的 2 字节。
+ *  一次总线搬完，比读 5 次单字快，也不会读到半新半旧的值。
+ *
+ *  【地址与偏移的区别，别混】
+ *      地址 = VM_REPORT_BASE + i * VM_REPORT_ADDR_STEP     （单位：字）
+ *      偏移 = i * VM_REPORT_ADDR_STEP * 2                   （单位：字节）
+ *  两者差一倍，混用就是上面那个"往后挪一格"的现象。
  *----------------------------------------------------------------------------*/
-static void ApplyCommandItem(u16 u16Addr, const u8 *pData, u8 u8Bytes)
-{
-	u8  u8I;
-	u16 u16Index;
-	u16 u16Value;
+#define REPLY_SLOT_COUNT        5       /* 0x1500 / 02 / 04 / 06 / 08 */
 
-	if ((u16Addr < VM_CMD_BASE) ||
-	    (u16Addr >= (u16)(VM_CMD_BASE + VM_CMD_WORDS)))
-	{
-		return;                         /* 不在命令区，丢弃 */
-	}
-
-	u16Index = (u16)(u16Addr - VM_CMD_BASE);
-
-	/* 帧里的数据是"高字节在前"，这里逐字组装成 u16。
-	 * 注意：不要图省事用指针强转整段拷贝 —— u8Bytes 可能是奇数长度
-	 * 的边界情况（虽然协议要求偶数），逐字组装最稳。 */
-	for (u8I = 0; u8I < u8Bytes; u8I += 2)
-	{
-		if ((u16Index + (u8I >> 1)) >= VM_CMD_WORDS)
-		{
-			break;
-		}
-
-		u16Value = ((u16)pData[u8I] << 8) | (u16)pData[u8I + 1];
-		VmCmdSet((u8)(u16Index + (u8I >> 1)), u16Value);
-	}
-}
+/* 这 5 个槽在 VP 里跨越的字数：5 槽 x 2 字 = 10 字（20 字节） */
+#define REPLY_SPAN_WORDS        ((u16)REPLY_SLOT_COUNT * VM_REPORT_ADDR_STEP)
 
 
 /*------------------------------------------------------------------------------
- *  内部：执行命令
+ *  每个槽在帧里携带的字节数
  *
- *  【防重复触发】
- *  MCU 每 10ms 都发一帧，如果命令字一直保持 "启动"，这里每帧都会执行。
- *  所以上层用"与上次不同才执行"的边沿检测。
- *  协议约定：MCU 发完一条命令后，下一帧必须把命令字清 0；
- *  若要连续两次执行同一命令，中间也必须插一帧 0。
+ *  【为什么是 1 字节】
+ *  `0x1500` 清洗状态、`0x1504`/`0x1506` 阀门状态、`0x1508` 运行方式(0-2)，
+ *  取值都在 0-255 内，帧里带 1 字节就够。每项省 1 字节，整帧 32B -> 27B，
+ *  10ms 周期下这是纯赚的带宽。
  *
- *  【这里的业务逻辑是骨架】
- *  目前只做了状态字的翻转，真正的清洗流程状态机在 ParamSettings.c
- *  或后续的 CleanProcess.c 里实现。这样分层的好处是：协议层与流程解耦，
- *  换流程不用动通信代码。
+ *  【VP 仍然占 2 字节，两个概念别混】
+ *  DGUS 的 VP 是 16 位宽，帧里发 1 字节还是 2 字节**不改变 VP 布局**。
+ *  组态里每槽依然占 4 字节（偶数编址、2 个字），`0x1501`/`0x1503` 仍是空位。
+ *  这里改的只是"帧里带多少"，不是"VP 占多少"。
+ *
+ *  【1 字节时取哪一字节】
+ *  屏上数值控件写入 1 时，VP 内存是 `00 01`（高字节在前），值在**低字节**。
+ *  所以宽度 1 时取 `buf[i*4 + 1]`；取 `buf[i*4]` 拿到的是高字节（恒 0），
+ *  发出去全是 0 —— 这个错看起来像"读不到 VP"，但实际是取错了字节。
+ *
+ *  【将来某项要 2 字节怎么办】
+ *  把对应位置改成 2 就行，循环会自动改用 `buf[i*4]`（高字节在前）。
+ *  典型场景：`0x1502` 若改传倒计时秒数 —— 清洗间隔 30 分钟 = 1800 秒，
+ *  早就超过 1 字节的 255 上限，那时这一项必须设成 2。
+ *
+ *  【必须 code】
+ *  放 xdata 会进 `?XD?INIT`，由 `C_STARTUP` 在 `sys_init()` 之前拷贝。
+ *  那时 32KB RAM 还没映射，初值全部落空，读出来是随机残留
+ *  （就是 docs 8.5 节那次实测：地址读成 38 9C 31 5A F8）。
  *----------------------------------------------------------------------------*/
-static void ExecuteCommand(u16 u16Cmd)
+static const u8 code s_au8ReplyBytes[] =
 {
-	switch (u16Cmd)
-	{
-	case COMMAND_START_CLEAN:
-		if (VmReportGet(REPORT_CLEAN_STATE) == CLEAN_STATE_IDLE)
-		{
-			VmReportSet(REPORT_CLEAN_STATE, CLEAN_STATE_RUNNING);
-			VmReportSet(REPORT_STAGE, STAGE_LAUNCH_OPEN);
-			VmReportSet(REPORT_LAUNCH_DONE, 0);
-		}
-		break;
-
-	case COMMAND_STOP_CLEAN:
-		VmReportSet(REPORT_CLEAN_STATE, CLEAN_STATE_IDLE);
-		VmReportSet(REPORT_STAGE, STAGE_IDLE);
-		VmReportSet(REPORT_COUNTDOWN, 0);
-		break;
-
-	case COMMAND_RESET_ALARM:
-		VmReportSet(REPORT_ALARM_CODE, ALARM_NONE);
-		VmReportSet(REPORT_ALARM_MAP_H, 0);
-		VmReportSet(REPORT_ALARM_MAP_L, 0);
-		VmReportSet(REPORT_CLEAN_STATE, CLEAN_STATE_IDLE);
-		break;
-
-	case COMMAND_SAVE_PARAM:
-		/* TODO: 通过 VP 0x0008 的 NOR_FLASH_RW_CMD 写片内数据库
-		 *       参数区 16 字 = 32 字节，一次写完即可。 */
-		VmReportSet(REPORT_PARAM_VERSION,
-		            (u16)(VmReportGet(REPORT_PARAM_VERSION) + 1));
-		break;
-
-	case COMMAND_LOAD_PARAM:
-		/* TODO: 从片内数据库读回，填入命令区缓存后 VmFlushCmd() */
-		break;
-
-	case COMMAND_VALVE_MANUAL:
-		/* 手动操作阀门属于安全相关动作，只在 RUN_MODE_MANUAL 下允许。
-		 * 参数 1 的含义：bit7-4 = 阀编号(0 发球,1 收球)，bit0 = 1 开 / 0 关。 */
-		if (VmReportGet(REPORT_RUN_MODE) == RUN_MODE_MANUAL)
-		{
-			VmReportSet(REPORT_STAGE, STAGE_IDLE);
-			VmReportSet(REPORT_CLEAN_STATE, CLEAN_STATE_MANUAL);
-		}
-		break;
-
-	case COMMAND_NONE:
-	default:
-		break;                          /* 心跳帧，不做动作 */
-	}
-}
+	1,      /* 槽 0 -> 0x1500 清洗状态       */
+	1,      /* 槽 1 -> 0x1502 倒计时/阶段    */
+	1,      /* 槽 2 -> 0x1504 发球阀状态     */
+	1,      /* 槽 3 -> 0x1506 收球阀状态     */
+	1       /* 槽 4 -> 0x1508 运行方式(0-2)  */
+};
 
 
 /*------------------------------------------------------------------------------
- *  内部：组应答帧
+ *  VP 读取缓冲
  *
- *  应答固定携带"上报区 16 个字"作为一个数据项：
- *      地址 0x1500，长度 32 字节
- *  帧总长 = 2(头) + 1(长度) + 3(项头) + 32(数据) + 2(CRC) + 2(尾) = 42 字节
- *  @115200 传输约 3.6ms，配合请求帧 1.6ms，往返 5.2ms，
- *  在 10ms 周期下余量约 4.8ms，留有充分裕度。
+ *  【必须 xdata 且不能定义时赋初值】
+ *  T5L 的 32KB 数据 RAM 映射在 MOVX 0x8000+，要在 sys_init() 之后才可访问；
+ *  带初值的话 Keil 会把它放进 ?XD?INIT，由 C_STARTUP 在 main() 之前拷贝，
+ *  那时 RAM 还没映射，拷贝全部落空（见 docs 8.5 节的实测记录）。
+ *  这里不需要初值，所以不写 "= {0}"。
+ *----------------------------------------------------------------------------*/
+static xdata u8 s_au8VpBuf[REPLY_SPAN_WORDS * 2];
+
+
+/*------------------------------------------------------------------------------
+ *  内部：读 VP 并组应答帧
  *
- *  如果以后状态字不够用，两个选择：
- *      1) 增加第二个数据项（地址 0x1510），帧长变成 78 字节，往返约 8.7ms，余量变小；
- *      2) 提升波特率到 460800 后可以随意扩。
- *  不要直接把这一个数据项的长度加到 64 字节 —— 帧会超 128 字节上限。
+ *  帧结构（5 项，每项 1 字节数据）：
+ *      A5 5A | 14 | 15 00 01 xx | 15 02 01 xx | 15 04 01 xx
+ *                   | 15 06 01 xx | 15 08 01 xx | CRC_L CRC_H | 5A A5
+ *      LEN = 0x14 = 20 = 5 项 x (地址2 + 长度1 + 数据1)
+ *      整帧 27 字节，@115200 约 2.3ms（原来是 32 字节 / 2.8ms）
+ *
+ *  【数据字节序】
+ *  宽度 2 时 sys_read_vp 塞进缓冲的就是"高字节在前"，与帧要求一致，不用交换。
+ *  宽度 1 时取低字节（见 s_au8ReplyBytes 的说明），也不要交换 ——
+ *  交换在这里没有意义，只会把值搬到高字节上去。
  *----------------------------------------------------------------------------*/
 static void SendReply(void)
 {
 	u16 u16Len;
+	u16 u16Addr;
+	u16 u16Byte;
+	u8  u8I;
+	u8  u8Bytes;
+
+	/* 一次总线占用读完 10 个字（0x1500-0x1509，共 20 字节）。
+	 * 第三个参数是**字数**，不是字节数：传 10 表示 20 字节。 */
+	VmReadReport(s_au8VpBuf, REPLY_SPAN_WORDS);
 
 	ProtocolReplyBegin();
-	ProtocolReplyAdd(VM_REPORT_BASE,
-	                 VmReportBuffer(),
-	                 (u8)(VM_REPORT_WORDS * 2));
+
+	for (u8I = 0; u8I < REPLY_SLOT_COUNT; u8I++)
+	{
+		/* 地址按字推进（每槽 2 字），偏移按字节推进（每槽 4 字节）。
+		 * 这两个数差一倍，写错就是"值整体往后挪一格"。 */
+		u16Addr = (u16)(VM_REPORT_BASE + (u16)u8I * VM_REPORT_ADDR_STEP);
+		u16Byte = (u16)((u16)u8I * VM_REPORT_ADDR_STEP * 2);
+		u8Bytes = s_au8ReplyBytes[u8I];
+
+		if (u8Bytes == 1)
+		{
+			/* 只发低字节：VP 是大端存储，值落在 buf[byte+1] 上 */
+			ProtocolReplyAdd(u16Addr, &s_au8VpBuf[u16Byte + 1], u8Bytes);
+		}
+		else
+		{
+			/* 发满一个字：从高字节开始，正好是 VP 的原始顺序 */
+			ProtocolReplyAdd(u16Addr, &s_au8VpBuf[u16Byte], u8Bytes);
+		}
+	}
+
 	u16Len = ProtocolReplyEnd();
 
 	Uart2SendBuf(ProtocolReplyBuf(), u16Len);
@@ -163,75 +167,47 @@ static void SendReply(void)
 
 /*------------------------------------------------------------------------------
  *  初始化
+ *
+ *  本阶段没有需要复位的状态（不维护命令边沿、不维护通信计时）。
+ *  保留这个空函数是为了让 main.c 的初始化序列在接入业务流程后不用改。
  *----------------------------------------------------------------------------*/
 void DeviceHandlerInit(void)
 {
-	s_u16LastCmd    = COMMAND_NONE;
-	s_u32LastRxTick = GetTick();
-	s_bLinkEverUp   = 0;
 }
 
 
 /*------------------------------------------------------------------------------
- *  处理一帧
+ *  处理一帧（主循环每 1ms 调用一次）
+ *
+ *  没有新帧时只做一次取帧判断就返回，开销可忽略，可以放心每毫秒调用。
  *----------------------------------------------------------------------------*/
 void DeviceHandlerProcess(void)
 {
 	const u8 *pFrame;
 	u8  u8PayloadLen;
-	u8  u8Pos;
-	u8  u8Next;
-	u16 u16Addr;
-	u8  u8Bytes;
-	const u8 *pData;
-	u16 u16Cmd;
 
-	/* ---- 1. 取帧 ---- */
+	/* ---- 1. 取帧 ----
+	 * ProtocolPoll 返回非 0 表示：
+	 *     帧头对 + 长度合法 + CRC 通过 + 帧尾对 + 帧内无超时
+	 * 四个条件全部满足。所以"能走到这里"本身就是对整帧的验收。 */
 	pFrame = ProtocolPoll(&u8PayloadLen);
 	if (pFrame == 0)
 	{
-		return;                         /* 没有新帧，立即返回 */
+		return;
 	}
 
-	/* ---- 2. 遍历数据项，写入命令区 ---- */
-	/* 用独立的 u8Next 承接下一项偏移，不要直接把 &u8Pos 当输出参数：
-	 * 那样入参和出参指向同一个变量，虽然当前实现是先读值再用，能正常工作，
-	 * 但改一次函数内部顺序就会静默出错。 */
-	u8Pos = 0;
-	while (ProtocolItemNext(pFrame, u8PayloadLen, u8Pos,
-	                        &u16Addr, &u8Bytes, &pData, &u8Next))
+	/* ---- 2. 数据区长度下限检查 ----
+	 * 至少要有 1 个数据项的项头（地址 2 字节 + 长度 1 字节）。
+	 * 不满足说明对端组帧有问题（或者发的是 5A A5 00 ... 这种空帧），
+	 * 这种帧不应答：应答了等于告诉主机"我接受了"，会掩盖对端的 bug。
+	 * 注意这里只看"长度够不够"，不看数据项的地址和内容。 */
+	if (u8PayloadLen < PROTO_ITEM_MIN)
 	{
-		ApplyCommandItem(u16Addr, pData, u8Bytes);
-		u8Pos = u8Next;
+		return;
 	}
 
-	/* ---- 3. 通信计数 ---- */
-	VmReportSet(REPORT_FRAME_COUNT,
-	            (u16)(VmReportGet(REPORT_FRAME_COUNT) + 1));
-	VmReportSet(REPORT_COMM_STAT,
-	            (u16)(ProtocolGetCrcErr() & 0x00FF));
-
-	s_u32LastRxTick = GetTick();
-	s_bLinkEverUp   = 1;
-
-	/* ---- 4. 命令执行（边沿触发） ---- */
-	u16Cmd = VmCmdGet(CMD_WORD);
-	if (u16Cmd != s_u16LastCmd)
-	{
-		s_u16LastCmd = u16Cmd;
-		if (u16Cmd != COMMAND_NONE)
-		{
-			ExecuteCommand(u16Cmd);
-		}
-	}
-
-	/* ---- 5. 刷新界面 ---- */
-	/* 整块刷，不是逐字刷：一次总线占用搬完 32 字节，
-	 * 界面最多滞后一个 DGUS 刷新周期(约 16ms)，看不出来。 */
-	VmFlushReport();
-	VmFlushCmd();
-
-	/* ---- 6. 应答 ---- */
+	/* ---- 3. 组应答 ----
+	 * 不看 pFrame 的内容，只承认"收到了一帧"。 */
 	SendReply();
 }
 
@@ -239,21 +215,15 @@ void DeviceHandlerProcess(void)
 /*------------------------------------------------------------------------------
  *  通信存活判定
  *
- *  【为什么放在屏侧判断】
- *  MCU 掉线时，屏必须自己知道，否则界面会一直显示最后一帧的旧数据，
- *  操作员以为设备还在正常跑。判定结果用于点亮"通信中断"报警。
+ *  【本阶段不做判定，恒返回 1】
+ *  阈值定多少取决于业务：10ms 一问一答时 200ms 无帧就该报警；
+ *  但如果以后改成"有事件才发"的低频模式，200ms 会疯狂误报。
+ *  现在流程还没定，先不引入这个常量，避免以后改阈值时漏改这里。
+ *
+ *  接入报警界面时改成：记录最近一次收到合法帧的 GetTick()，
+ *  与本刻做差值，超过阈值返回 0。
  *----------------------------------------------------------------------------*/
 u8 DeviceHandlerIsLinkAlive(void)
 {
-	if (!s_bLinkEverUp)
-	{
-		return 0;
-	}
-
-	if ((u32)(GetTick() - s_u32LastRxTick) > COMMUNICATION_TIMEOUT_MS)
-	{
-		return 0;
-	}
-
 	return 1;
 }

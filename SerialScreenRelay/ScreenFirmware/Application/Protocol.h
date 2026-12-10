@@ -164,13 +164,14 @@ u8 ProtocolItemNext(const u8 *pFrame, u8 u8PayloadLen, u8 u8Pos,
  *
  *  用法：
  *      ProtocolReplyBegin();
- *      ProtocolReplyAdd(0x1500, pData, 8);
- *      ProtocolReplyAdd(0x1504, pData2, 4);
+ *      ProtocolReplyAdd(0x1500, pData, 1);      -> 1 字节状态量
+ *      ProtocolReplyAdd(0x1504, pData2, 4);     -> 2 个字
  *      u16Len = ProtocolReplyEnd();
  *      Uart2SendBuf(ProtocolReplyBuf(), u16Len);
  *
  *  三项必须成对使用，中间不能插入其它协议操作（用的是同一块发送缓冲）。
- *  ProtocolReplyAdd 返回 0 表示该数据项被拒绝（长度为奇数 / 超长 / 超预算）。
+ *  ProtocolReplyAdd 返回 0 表示该数据项被拒绝（长度为 0 / 超单项上限 8 / 超预算）。
+ *  **长度不要求偶数** —— 帧里带几个字节由调用方按项决定，与 VP 的 16 位宽度无关。
  *----------------------------------------------------------------------------*/
 void  ProtocolReplyBegin(void);
 u8    ProtocolReplyAdd(u16 u16Addr, const u8 *pData, u8 u8Bytes);
