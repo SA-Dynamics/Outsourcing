@@ -1,4 +1,5 @@
 #include "sys.h"
+#include "Timer.h"
 #include "Uart2.h"
 #include "Protocol.h"
 #include "VariableManager.h"
@@ -54,6 +55,12 @@ void main(void)
 	 * 所有 xdata 变量也才可访问。 */
 	sys_init();
 
+	/* ---- 1.5 计时模块 ----
+	 * 只清零"起点不可信"的异常计数，不依赖 C_STARTUP 的隐式清零。
+	 * 必须放在 sys_init() 之后：sys_init 之前 xdata 还没映射，
+	 * 之后 1ms 节拍才是真实时间。 */
+	TimerInit();
+
 	/* ---- 2. 协议与串口 ----
 	 * 先初始化协议状态机，再开串口中断。顺序反了的话，
 	 * 中断可能在状态机还是随机值时进来。 */
@@ -66,6 +73,7 @@ void main(void)
 	 * 组态里配好的初值冲掉；当前阶段屏侧对这些地址只读不写。 */
 	VariableManagerInit();
 	DeviceHandlerInit();
+	ParamSettingsInit();
 
 	u32LastTick = GetTick();
 
@@ -90,7 +98,8 @@ void main(void)
 			 * 没有新帧时这里只做几次判断就返回，开销可忽略。 */
 			DeviceHandlerProcess();
 
-			/* 界面侧的参数录入/密码校验状态机，暂为空实现 */
+			/* 界面侧的参数录入/密码校验状态机。
+			 * 内部按 100ms 分频轮询 0x2500，不是每拍都读 VP。 */
 			ParamSettingsHandler();
 		}
 	}

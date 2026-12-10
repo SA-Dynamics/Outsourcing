@@ -83,6 +83,10 @@ typedef signed long     s32;
  *  GetTick()            取系统毫秒计数。返回的是"开机以来累计毫秒"，
  *                       判断超时请用 (GetTick() - t0) >= timeout 的差值写法，
  *                       u32 自然回绕，不会因为溢出出错。
+ *                       【不要写 if (GetTick() >= t0 + timeout)】——
+ *                       回绕点之后这种写法会永不成立，超时再也不触发。
+ *                       业务代码建议直接用 Timer.h 的 TimerIsTimeout()。
+ *                       【不可在中断里调用】C51 非可重入，局部变量静态分配。
  *----------------------------------------------------------------------------*/
 void sys_init(void);
 void sys_delay_about_ms(u16 ms);
