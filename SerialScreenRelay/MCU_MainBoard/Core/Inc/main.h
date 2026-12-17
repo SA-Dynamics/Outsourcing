@@ -57,6 +57,34 @@ void Error_Handler(void);
 /* USER CODE END EFP */
 
 /* Private defines -----------------------------------------------------------*/
+#define S8_Pin GPIO_PIN_0
+#define S8_GPIO_Port GPIOC
+#define S7_Pin GPIO_PIN_1
+#define S7_GPIO_Port GPIOC
+#define S6_Pin GPIO_PIN_2
+#define S6_GPIO_Port GPIOC
+#define S5_Pin GPIO_PIN_3
+#define S5_GPIO_Port GPIOC
+#define S4_Pin GPIO_PIN_4
+#define S4_GPIO_Port GPIOA
+#define S3_Pin GPIO_PIN_5
+#define S3_GPIO_Port GPIOA
+#define S2_Pin GPIO_PIN_6
+#define S2_GPIO_Port GPIOA
+#define S1_Pin GPIO_PIN_7
+#define S1_GPIO_Port GPIOA
+#define SW2_Pin GPIO_PIN_12
+#define SW2_GPIO_Port GPIOB
+#define K2_Pin GPIO_PIN_13
+#define K2_GPIO_Port GPIOB
+#define K1_Pin GPIO_PIN_14
+#define K1_GPIO_Port GPIOB
+#define SW1_Pin GPIO_PIN_15
+#define SW1_GPIO_Port GPIOB
+#define K4_Pin GPIO_PIN_6
+#define K4_GPIO_Port GPIOC
+#define K3_Pin GPIO_PIN_7
+#define K3_GPIO_Port GPIOC
 
 /* USER CODE BEGIN Private defines */
 

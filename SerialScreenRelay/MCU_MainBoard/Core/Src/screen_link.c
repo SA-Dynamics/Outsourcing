@@ -1,0 +1,567 @@
+#include "screen_link.h"
+#include "screen_protocol.h"
+#include "screen_config.h"
+
+/*==============================================================================
+ *  screen_link.c  ——  串口屏通信链路实现（主机侧，2026-12-16 精简协议）
+ *
+ *  【每 10ms 一次问答】
+ *      MCU 请求：5 个点位检测（ID 0x65~0x69，各 1 字节）
+ *                + 若有保存确认待发（ID 0xE4，1 字节子码）
+ *      屏应答：4 个操作员控制状态（ID 0x01/0x03/0x04/0x05，各 1 字节）
+ *                + 若有保存事件：配置项（ID 0x06~0x15）+ ID 0xC8 子码
+ *
+ *  【配置保存的幂等处理】
+ *  屏侧在收到 E4 前会持续重发同一份配置 + C8。MCU 收到 C8 后：
+ *      1) 把本次帧里解析出的配置项更新到运行配置
+ *      2) 与 Flash 已保存值比较：相同不擦写；不同才擦写（ScreenConfig）
+ *      3) 置 E4 待发送子码，下一帧请求带上 E4
+ *  Flash 操作放在主循环里做（不在串口中断里擦写），中断侧只记录事件。
+ *============================================================================*/
+
+
+/*------------------------------------------------------------------------------
+ *  出厂配置（与 HMI 变量表默认值一致；Flash 有效时用 Flash 值覆盖）
+ *----------------------------------------------------------------------------*/
+static const uint16_t s_au16DefaultCfg[SCREEN_CFG_COUNT] =
+{
+    30U,        /* 0 清洗流程间隔(分钟) */
+    20U,        /* 1 阀门时间设定(秒) */
+    0U,         /* 2 震球时间(秒) */
+    1U,         /* 3 发球次数 */
+    10U,        /* 4 发球时长(秒) */
+    1U,         /* 5 收球次数 */
+    20U,        /* 6 收球时长(秒) */
+    0U,         /* 7 收球间隔(秒) */
+    20U,        /* 8 发球阀打开到收球阀打开时间间隔(秒) */
+    30U,        /* 9 发球阀开合超时报警(秒) */
+    35U,        /* 10 收球阀开合超时报警(秒) */
+    5U,         /* 11 水流开关延迟关闭时间(分钟) */
+    1U,         /* 12 设备ID */
+    2U,         /* 13 Modbus通讯地址 */
+    9600U,      /* 14 Modbus波特率(实际值) */
+    0U          /* 15 Modbus校验方式 */
+};
+
+
+/*------------------------------------------------------------------------------
+ *  内部状态
+ *----------------------------------------------------------------------------*/
+static UART_HandleTypeDef *s_pHuart = 0;
+
+static uint8_t s_u8RxBuf[SCREEN_LINK_RX_BUF_SIZE];
+static uint8_t s_u8TxBuf[SCREEN_LINK_TX_BUF_SIZE];
+
+static volatile uint8_t  s_bTxBusy = 0U;
+static uint8_t  s_bWaitingReply = 0U;
+static uint32_t s_u32LastTxTick = 0U;
+static uint32_t s_u32TxTick = 0U;
+static uint32_t s_u32TxBusyTick = 0U;
+static uint8_t  s_bLinkUp = 0U;
+
+static uint8_t s_au8PointInput[SCREEN_POINT_COUNT];
+
+/* 中断 -> 主循环：待处理的 C8 保存事件（带一份完整配置快照） */
+static volatile uint8_t  s_bEventPending = 0U;
+static volatile uint8_t  s_u8EventSubcode = 0U;
+static volatile uint16_t s_au16PendingCfg[SCREEN_CFG_COUNT];
+static uint16_t s_au16SaveWork[SCREEN_CFG_COUNT];
+
+/* 主循环 -> 组帧：待发送的 E4 子码 */
+static uint8_t s_u8AckPending = 0U;
+
+static ScreenStatus_t   s_status;
+static ScreenLinkDiag_t s_diag;
+
+
+/*------------------------------------------------------------------------------
+ *  串口帧 ID 0x06~0x15 -> 配置数组下标 0~15
+ *----------------------------------------------------------------------------*/
+static uint8_t CfgIdToIndex(uint8_t u8Id)
+{
+    return (uint8_t)(u8Id - SCREEN_ID_CFG_FIRST);
+}
+
+
+/*------------------------------------------------------------------------------
+ *  Modbus 波特率索引 -> 实际波特率（1/2/3）
+ *  返回 0 表示非法索引（暂不更新）
+ *----------------------------------------------------------------------------*/
+static uint16_t DecodeBaudIndex(uint8_t u8Index)
+{
+    if (u8Index == 1U)
+    {
+        return 9600U;
+    }
+    if (u8Index == 2U)
+    {
+        return 19200U;
+    }
+    if (u8Index == 3U)
+    {
+        return 115200U;
+    }
+    return 0U;
+}
+
+
+/*------------------------------------------------------------------------------
+ *  组请求帧
+ *  返回 0 表示组帧失败，此时本周期不发。
+ *----------------------------------------------------------------------------*/
+static uint16_t BuildRequest(void)
+{
+    ScreenWriter_t writer;
+    uint8_t u8I;
+    uint8_t u8Val;
+    uint16_t u16Len;
+
+    ScreenWriterBegin(&writer, s_u8TxBuf, SCREEN_LINK_TX_BUF_SIZE);
+
+    /* 5 个点位检测状态：ID 0x65~0x69，值 0/1，各 1 字节 */
+    for (u8I = 0U; u8I < SCREEN_POINT_COUNT; u8I++)
+    {
+        u8Val = (s_au8PointInput[u8I] != 0U) ? 1U : 0U;
+        if (ScreenWriterAddItem(&writer,
+                                (uint8_t)(SCREEN_ID_POINT_FIRST + u8I),
+                                &u8Val, 1U) == 0U)
+        {
+            return 0U;
+        }
+    }
+
+    /* 保存确认（若待发）：ID 0xE4，1 字节子码 */
+    if (s_u8AckPending != 0U)
+    {
+        u8Val = s_u8AckPending;
+        if (ScreenWriterAddItem(&writer,
+                                SCREEN_ID_EVENT_ACK,
+                                &u8Val, 1U) == 0U)
+        {
+            return 0U;
+        }
+    }
+
+    u16Len = ScreenWriterEnd(&writer);
+    return u16Len;
+}
+
+
+/*------------------------------------------------------------------------------
+ *  发送一帧请求
+ *----------------------------------------------------------------------------*/
+static void SendRequest(void)
+{
+    uint16_t u16Len;
+    uint32_t u32Now;
+
+    if ((s_pHuart == 0) || (s_bTxBusy != 0U))
+    {
+        return;
+    }
+
+    u16Len = BuildRequest();
+    if (u16Len == 0U)
+    {
+        s_diag.u8LastError = SCREEN_ERR_PARSE;
+        return;
+    }
+
+    u32Now = HAL_GetTick();
+    if (HAL_UART_Transmit_DMA(s_pHuart, s_u8TxBuf, u16Len) == HAL_OK)
+    {
+        s_bTxBusy       = 1U;
+        s_u32TxBusyTick = u32Now;
+        s_bWaitingReply = 1U;
+        s_u32TxTick     = u32Now;
+
+        /* E4 是"本次保存完成"的一次性回应；若屏没收到，屏会继续发 C8，
+         * MCU 收到重复 C8 后会再次置位并重发 E4。 */
+        s_u8AckPending = 0U;
+    }
+    else
+    {
+        s_diag.u8LastError = SCREEN_ERR_TX_BUSY;
+    }
+}
+
+
+/*------------------------------------------------------------------------------
+ *  处理中断侧上报的 C8 保存事件（主循环上下文）
+ *  先拷贝快照再清 pending 标志，避免与中断写入冲突。
+ *----------------------------------------------------------------------------*/
+static void ProcessConfigEvent(void)
+{
+    uint8_t u8I;
+    uint8_t u8Subcode;
+
+    if (s_bEventPending == 0U)
+    {
+        return;
+    }
+
+    u8Subcode = s_u8EventSubcode;
+    for (u8I = 0U; u8I < SCREEN_CFG_COUNT; u8I++)
+    {
+        s_au16SaveWork[u8I] = s_au16PendingCfg[u8I];
+    }
+    s_bEventPending = 0U;           /* 允许中断捕获下一帧重复的 C8 */
+
+    if (ScreenConfigSaveIfChanged(s_au16SaveWork) == 0U)
+    {
+        s_diag.u8ConfigSaveErr = 1U;
+    }
+    else
+    {
+        s_diag.u8ConfigSaveErr = 0U;
+    }
+
+    /* 当前阶段默认返回成功，无论 Flash 是否真的写入成功都回 E4；
+     * 失败已记录在 diag.u8ConfigSaveErr 中供后续处理。 */
+    s_u8AckPending = u8Subcode;
+}
+
+
+/*==============================================================================
+ *  对外接口
+ *============================================================================*/
+
+void ScreenLinkInit(UART_HandleTypeDef *pHuart)
+{
+    uint8_t u8I;
+
+    s_pHuart = pHuart;
+
+    for (u8I = 0U; u8I < SCREEN_POINT_COUNT; u8I++)
+    {
+        s_au8PointInput[u8I] = 0U;
+    }
+
+    s_status.u8CleanState        = 0U;
+    s_status.u8LaunchValveState  = 0U;
+    s_status.u8CollectValveState = 0U;
+    s_status.u8RunMode           = 1U;      /* HMI 默认：手动 */
+
+    /* 配置初值：优先 MCU Flash 已保存值，否则出厂默认值 */
+    ScreenConfigInit();
+    if (ScreenConfigIsValid() != 0U)
+    {
+        const uint16_t *pSaved = ScreenConfigGetSaved();
+        for (u8I = 0U; u8I < SCREEN_CFG_COUNT; u8I++)
+        {
+            s_status.au16Config[u8I] = pSaved[u8I];
+        }
+    }
+    else
+    {
+        for (u8I = 0U; u8I < SCREEN_CFG_COUNT; u8I++)
+        {
+            s_status.au16Config[u8I] = s_au16DefaultCfg[u8I];
+        }
+    }
+
+    s_diag.u16RxOk          = 0U;
+    s_diag.u16Lost          = 0U;
+    s_diag.u16CrcErr        = 0U;
+    s_diag.u8LastError      = SCREEN_ERR_NONE;
+    s_diag.u8ConfigSaveErr  = 0U;
+
+    s_bTxBusy       = 0U;
+    s_bWaitingReply = 0U;
+    s_bLinkUp       = 0U;
+    s_bEventPending = 0U;
+    s_u8EventSubcode = 0U;
+    s_u8AckPending  = 0U;
+
+    s_u32LastTxTick = HAL_GetTick();
+    s_u32TxTick     = s_u32LastTxTick;
+    s_u32TxBusyTick = s_u32LastTxTick;
+
+    if (s_pHuart != 0)
+    {
+        (void)HAL_UARTEx_ReceiveToIdle_DMA(s_pHuart,
+                                           s_u8RxBuf,
+                                           SCREEN_LINK_RX_BUF_SIZE);
+    }
+}
+
+
+void ScreenLinkProcess(void)
+{
+    uint32_t u32Now;
+
+    /* ---- 1. 处理配置保存事件（可能阻塞于 Flash 擦写，放在调度前） ---- */
+    ProcessConfigEvent();
+
+    u32Now = HAL_GetTick();
+
+    /* ---- 2. 应答超时判定 ---- */
+    if ((s_bWaitingReply != 0U) &&
+        ((uint32_t)(u32Now - s_u32TxTick) >= SCREEN_LINK_TIMEOUT_MS))
+    {
+        s_bWaitingReply    = 0U;
+        s_diag.u8LastError = SCREEN_ERR_TIMEOUT;
+
+        if (s_diag.u16Lost < 0xFFFFU)
+        {
+            s_diag.u16Lost++;
+        }
+
+        if (s_diag.u16Lost >= SCREEN_LINK_LOST_THRESHOLD)
+        {
+            s_bLinkUp = 0U;
+        }
+    }
+
+    /* ---- 3. DMA 发送卡死保护 ---- */
+    if ((s_bTxBusy != 0U) &&
+        ((uint32_t)(u32Now - s_u32TxBusyTick) > 20U))
+    {
+        s_bTxBusy = 0U;
+    }
+
+    /* ---- 4. 周期调度 ----
+     * 只有"上一帧已收到应答(或已判超时) 且 发送 DMA 空闲"才发下一帧，
+     * 避免大帧还没收完下一帧就挤出去；常规帧仍是严格 10ms 周期。 */
+    if ((s_bWaitingReply == 0U) && (s_bTxBusy == 0U) &&
+        ((uint32_t)(u32Now - s_u32LastTxTick) >= SCREEN_LINK_PERIOD_MS))
+    {
+        s_u32LastTxTick = u32Now;
+        SendRequest();
+    }
+}
+
+
+void ScreenLinkOnRxEvent(uint16_t u16Size)
+{
+    ScreenPayload_t payload;
+    const uint8_t *pData;
+    uint8_t  u8Id;
+    uint8_t  u8Bytes;
+    uint8_t  u8Pos;
+    uint8_t  u8Next;
+    uint8_t  u8EventC8;
+    uint8_t  u8I;
+    uint8_t  u8Idx;
+    uint16_t u16Val;
+    uint16_t u16Expected;
+
+    if ((u16Size == 0U) || (u16Size > SCREEN_LINK_RX_BUF_SIZE))
+    {
+        return;
+    }
+
+    if (ScreenProtocolParseReply(s_u8RxBuf, u16Size, &payload) == 0U)
+    {
+        if (s_diag.u16CrcErr < 0xFFFFU)
+        {
+            s_diag.u16CrcErr++;
+        }
+        s_diag.u8LastError = SCREEN_ERR_CRC;
+        return;
+    }
+
+    u8EventC8 = 0U;
+    u8Pos = 0U;
+    while (ScreenItemNext(payload.pPayload,
+                          payload.u8PayloadLen,
+                          u8Pos,
+                          &u8Id,
+                          &u8Bytes,
+                          &pData,
+                          &u8Next) != 0U)
+    {
+        /* ---- 操作员控制状态 ---- */
+        if (u8Id == SCREEN_ID_CLEAN_STATE)
+        {
+            if (u8Bytes == 1U)
+            {
+                s_status.u8CleanState = pData[0];
+            }
+        }
+        else if (u8Id == SCREEN_ID_LAUNCH_VALVE)
+        {
+            if (u8Bytes == 1U)
+            {
+                s_status.u8LaunchValveState = pData[0];
+            }
+        }
+        else if (u8Id == SCREEN_ID_COLLECT_VALVE)
+        {
+            if (u8Bytes == 1U)
+            {
+                s_status.u8CollectValveState = pData[0];
+            }
+        }
+        else if (u8Id == SCREEN_ID_RUN_MODE)
+        {
+            if (u8Bytes == 1U)
+            {
+                s_status.u8RunMode = pData[0];
+            }
+        }
+        /* ---- 配置项 ID 0x06~0x15 ---- */
+        else if ((u8Id >= SCREEN_ID_CFG_FIRST) && (u8Id <= SCREEN_ID_CFG_LAST))
+        {
+            u8Idx = CfgIdToIndex(u8Id);
+            /* idx 0~11 是 2 字节；idx 12~15 是 1 字节 */
+            u16Expected = (u8Idx < 12U) ? 2U : 1U;
+            if ((uint16_t)u8Bytes == u16Expected)
+            {
+                if (u8Idx < 12U)
+                {
+                    u16Val = (uint16_t)(((uint16_t)pData[0] << 8) | (uint16_t)pData[1]);
+                }
+                else
+                {
+                    u16Val = (uint16_t)pData[0];
+                }
+
+                if (u8Idx == SCREEN_CFG_MODBUS_BAUD)
+                {
+                    /* 1/2/3 -> 9600/19200/115200；非法索引忽略，保持原值 */
+                    uint16_t u16Baud = DecodeBaudIndex((uint8_t)u16Val);
+                    if (u16Baud != 0U)
+                    {
+                        s_status.au16Config[u8Idx] = u16Baud;
+                    }
+                }
+                else
+                {
+                    s_status.au16Config[u8Idx] = u16Val;
+                }
+            }
+        }
+        /* ---- 保存事件 ---- */
+        else if (u8Id == SCREEN_ID_EVENT_SAVE)
+        {
+            if (u8Bytes == 1U)
+            {
+                u8EventC8 = pData[0];
+            }
+        }
+
+        u8Pos = u8Next;
+    }
+
+    if (s_diag.u16RxOk < 0xFFFFU)
+    {
+        s_diag.u16RxOk++;
+    }
+
+    s_diag.u16Lost     = 0U;
+    s_diag.u8LastError = SCREEN_ERR_NONE;
+    s_bWaitingReply    = 0U;
+    s_bLinkUp          = 1U;
+
+    /* 本帧带了保存事件：把当前完整配置快照交给主循环保存并回 E4。
+     * 若上一份还没被主循环取走，就不覆盖（屏会持续重发，下一帧仍在）。 */
+    if ((u8EventC8 != 0U) && (s_bEventPending == 0U))
+    {
+        for (u8I = 0U; u8I < SCREEN_CFG_COUNT; u8I++)
+        {
+            s_au16PendingCfg[u8I] = s_status.au16Config[u8I];
+        }
+        s_u8EventSubcode = u8EventC8;
+        s_bEventPending  = 1U;
+    }
+}
+
+
+void ScreenLinkSetPointInput(uint8_t u8Index, uint8_t u8Value)
+{
+    if (u8Index >= SCREEN_POINT_COUNT)
+    {
+        return;
+    }
+    s_au8PointInput[u8Index] = (u8Value != 0U) ? 1U : 0U;
+}
+
+
+uint8_t ScreenLinkGetPointInput(uint8_t u8Index)
+{
+    if (u8Index >= SCREEN_POINT_COUNT)
+    {
+        return 0U;
+    }
+    return s_au8PointInput[u8Index];
+}
+
+
+uint8_t ScreenLinkIsUp(void)
+{
+    return s_bLinkUp;
+}
+
+
+const ScreenStatus_t *ScreenLinkGetStatus(void)
+{
+    return &s_status;
+}
+
+
+const ScreenLinkDiag_t *ScreenLinkGetDiag(void)
+{
+    return &s_diag;
+}
+
+
+uint16_t ScreenLinkGetConfig(uint8_t u8Index)
+{
+    if (u8Index >= SCREEN_CFG_COUNT)
+    {
+        return 0U;
+    }
+    return s_status.au16Config[u8Index];
+}
+
+
+/*==============================================================================
+ *  HAL 回调
+ *============================================================================*/
+
+void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart, uint16_t Size)
+{
+    if ((s_pHuart != 0) && (huart == s_pHuart))
+    {
+        /* 【前提】USART2_RX 的 DMA 必须是 NORMAL 模式（usart.c / ioc）。
+         * 半传输事件不是一帧结束：82B 的大帧（上电同步/保存全部配置）
+         * 超过 128B 缓冲的一半（64B）时 DMA 会先报 HT。此时若重装接收，
+         * 后半帧会被截掉且下一帧错位，大帧永远解析不了、屏的待确认状态
+         * 也永远清不掉。这里直接忽略 HT，继续等 IDLE/TC。 */
+        if (HAL_UARTEx_GetRxEventType(huart) == HAL_UART_RXEVENT_HT)
+        {
+            return;
+        }
+
+        ScreenLinkOnRxEvent(Size);
+
+        /* 只有 NORMAL 模式 + IDLE 结束后 HAL 才会把 RxState 复位为 READY，
+         * 这里的重装才会真正生效并把 DMA 写指针拉回 s_u8RxBuf[0]。 */
+        (void)HAL_UARTEx_ReceiveToIdle_DMA(s_pHuart,
+                                           s_u8RxBuf,
+                                           SCREEN_LINK_RX_BUF_SIZE);
+    }
+}
+
+
+/* 帧错误/噪声/溢出会由 HAL 中止 DMA 接收并回调这里；不重新装载的话，
+ * 一次干扰之后这个方向就再也收不到帧了（表现为一直超时丢包）。 */
+void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
+{
+    if ((s_pHuart != 0) && (huart == s_pHuart))
+    {
+        (void)HAL_UARTEx_ReceiveToIdle_DMA(s_pHuart,
+                                           s_u8RxBuf,
+                                           SCREEN_LINK_RX_BUF_SIZE);
+    }
+}
+
+
+void HAL_UART_TxCpltCallback(UART_HandleTypeDef *huart)
+{
+    if ((s_pHuart != 0) && (huart == s_pHuart))
+    {
+        s_bTxBusy = 0U;
+    }
+}

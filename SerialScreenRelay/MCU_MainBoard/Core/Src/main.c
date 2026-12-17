@@ -56,7 +56,55 @@ void SystemClock_Config(void);
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
+/*==============================================================================
+ *  阀门继电器输出（先做两路）
+ *
+ *  依据 docs/点位对照信息.txt：
+ *      PC7 -> 发球阀继电器  <- HMI 0x1504 发球阀状态（应答 ID 0x03）
+ *      PC6 -> 收球阀继电器  <- HMI 0x1506 收球阀状态（应答 ID 0x04）
+ *
+ *  PC6/PC7 已由 MX_GPIO_Init() 配成推挽输出（CubeMX 里引脚名是 K4/K3），
+ *  这里只按屏下发的操作员状态写电平，不重复初始化引脚。
+ *
+ *  【电平极性】HMI 语义 0=关 / 1=开，这里默认 1 -> 高电平吸合。
+ *  若驱动板为低电平有效，把 RELAY_ON_LEVEL 改成 GPIO_PIN_RESET 即可。
+ *============================================================================*/
+#define RELAY_LAUNCH_GPIO_PORT      GPIOC
+#define RELAY_LAUNCH_GPIO_PIN       GPIO_PIN_7      /* PC7 发球阀继电器 */
+#define RELAY_COLLECT_GPIO_PORT     GPIOC
+#define RELAY_COLLECT_GPIO_PIN      GPIO_PIN_6      /* PC6 收球阀继电器 */
 
+#define RELAY_ON_LEVEL              GPIO_PIN_SET
+#define RELAY_OFF_LEVEL             GPIO_PIN_RESET
+
+/* 通信中断失效策略：1 = 两路继电器全部断开（关阀）；0 = 保持最后状态
+ * 注意：此前的"继电器咔哒/状态延迟 1s"根因是 USART2 RX DMA 被配成
+ * DMA_CIRCULAR，链路一直解析旧帧导致连续超时；2026-12-17 已在 usart.c
+ * 和 .ioc 中改为 DMA_NORMAL。链路正常后此处应保持 1，保留断链关阀保护。 */
+#define RELAY_FAILSAFE_OFF_ON_LOST  1
+
+static void ValveRelayApply(void)
+{
+  const ScreenStatus_t *pStatus = ScreenLinkGetStatus();
+  GPIO_PinState eLaunch;
+  GPIO_PinState eCollect;
+
+#if RELAY_FAILSAFE_OFF_ON_LOST
+  if (ScreenLinkIsUp() == 0U)
+  {
+    eLaunch  = RELAY_OFF_LEVEL;
+    eCollect = RELAY_OFF_LEVEL;
+  }
+  else
+#endif
+  {
+    eLaunch  = (pStatus->u8LaunchValveState != 0U) ? RELAY_ON_LEVEL : RELAY_OFF_LEVEL;
+    eCollect = (pStatus->u8CollectValveState != 0U) ? RELAY_ON_LEVEL : RELAY_OFF_LEVEL;
+  }
+
+  HAL_GPIO_WritePin(RELAY_LAUNCH_GPIO_PORT, RELAY_LAUNCH_GPIO_PIN, eLaunch);
+  HAL_GPIO_WritePin(RELAY_COLLECT_GPIO_PORT, RELAY_COLLECT_GPIO_PIN, eCollect);
+}
 /* USER CODE END 0 */
 
 /**
@@ -90,6 +138,7 @@ int main(void)
   MX_GPIO_Init();
   MX_DMA_Init();
   MX_USART2_UART_Init();
+  MX_USART1_UART_Init();
   /* USER CODE BEGIN 2 */
 
   /* 启动与串口屏的一问一答链路：
@@ -111,9 +160,12 @@ int main(void)
      * 通信结果通过 ScreenLinkGetStatus() / ScreenLinkIsUp() 取用。 */
     ScreenLinkProcess();
 
-    /* USER CODE END 3 */
-  }
+    /* 阀门继电器输出：PC7 跟 0x1504(发球阀)，PC6 跟 0x1506(收球阀)。
+     * 只有收到并校验通过的屏应答才会更新状态，本函数只做两次 GPIO 写。 */
+    ValveRelayApply();
+
   /* USER CODE END 3 */
+  }
 }
 
 /**
