@@ -4,6 +4,7 @@
 #include "Protocol.h"
 #include "VariableManager.h"
 #include "DeviceHandler.h"
+#include "ConfigManager.h"
 #include "ParamSettings.h"
 
 /*==============================================================================
@@ -72,6 +73,7 @@ void main(void)
 	 * 0x15xx 的初值由 DGUS 组态工程负责，C51 上电再覆盖一次会把
 	 * 组态里配好的初值冲掉；当前阶段屏侧对这些地址只读不写。 */
 	VariableManagerInit();
+	ConfigManagerInit();
 	DeviceHandlerInit();
 	ParamSettingsInit();
 
@@ -92,11 +94,13 @@ void main(void)
 			/* 残帧超时保护：半截帧不能一直挂着，否则通信会假死 */
 			ProtocolTick1ms();
 
-			/* 收帧 -> 从 VP 回读 0x1500-0x1508 -> 应答。
-			 * 当前阶段不解析命令、不改任何 VP，发任意帧都不会改变
-			 * 屏上这几个变量的值，回的就是界面此刻的真实值。
+			/* 收帧、解析点位/确认、组应答。
 			 * 没有新帧时这里只做几次判断就返回，开销可忽略。 */
 			DeviceHandlerProcess();
+
+			/* 配置保存：100ms 轮询 0x2054，检测到 0x0D0D 后
+			 * 写屏内 Flash、清标志、置待确认事件。 */
+			ConfigManagerProcess();
 
 			/* 界面侧的参数录入/密码校验状态机。
 			 * 内部按 100ms 分频轮询 0x2500，不是每拍都读 VP。 */

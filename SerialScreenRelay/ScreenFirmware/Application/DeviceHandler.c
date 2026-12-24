@@ -2,228 +2,572 @@
 #include "Protocol.h"
 #include "Uart2.h"
 #include "VariableManager.h"
+#include "ConfigManager.h"
+#include "Timer.h"
 
 /*==============================================================================
- *  DeviceHandler.c  ——  请求接收与应答回读
+ *  DeviceHandler.c  ——  请求接收、应答组帧与屏内显示逻辑（屏侧）
  *
- *  【当前阶段的功能边界：只读，不写，不判断命令语义】
+ *  【数据流向】
+ *      MCU 请求帧
+ *         |  解析 0x65~0x69 -> VP 0x3500/02/04/06/08（值变化才写）
+ *         |  解析 0x6A~0x6F -> VP 0x3510/12/14/16/18/1A（值变化才写）
+ *         |  解析 0xA0      -> 流程状态：0x1602/0x1604 当前位 700ms 闪烁；
+ *         |                    0x1600 小球动画 1s 左移循环
+ *         |  解析 0xE4      -> 通知 ConfigManager 清除待确认事件
+ *         v
+ *      组应答帧
+ *         |  始终带 4 个操作员控制状态（ID 0x01/0x03/0x04/0x05）
+ *         |  有待发校时时附带 0x80（6 字节 年 月 日 时 分 秒）
+ *         |  有待确认事件时附带配置数据 + 0xC8 子码
+ *         v
+ *       UART2 发出
  *
- *      收到一帧合法请求  ->  读 VP 0x1500 起 10 个字  ->  挑 5 个槽组应答
+ *  【应答帧最大情况（上电同步 / 保存全部配置 + 校时）】
+ *      4 状态项 : 4 * (2+1) = 12 字节
+ *      0x80     : 2 + 6 = 8 字节
+ *      13 清洗项: 12*4 + 3 = 51 字节
+ *      3 Modbus : 3 * 3 = 9 字节
+ *      0xC8     : 3 字节
+ *      数据区 LEN = 83 字节，整帧 90 字节 <= 128 字节。
  *
- *  就这三步，没有别的。
+ *  【校时 0x80 来源】
+ *      屏侧无掉电电池；HMI 时间校准页写 DGUS RTC 0x0010（年 月 日 周 时 分 秒）。
+ *      C51 每 100ms 读一次 0x0010：
+ *        - 年月日时/分变化 -> 判定时间被修改
+ *        - 秒变化不是 +1（跳变）-> 判定时间被修改
+ *      触发后把 6 字节装入待发缓冲并在后续应答中连续附带 50 帧（约 0.5s）
+ *      保证 MCU 收到；之后不再重复发送。
  *
- *  - 不解析 0x3500 的内容：既不判断是"启动"还是"停止"，也不存进命令区。
- *    协议层已经用 CRC 保证了字节完整，命令字的含义属于业务流程，
- *    流程没定义之前解析它只会引入无意义的副作用。
- *  - 不写任何 VP：屏侧的 0x15xx 由组态控件自己维护，C51 一旦也去写，
- *    两个写入者会互相覆盖，表现出来就是"屏幕上莫名其妙有值在跳"。
- *  - 不做断线判定：心跳超时的阈值要等业务流程定了"多久算掉线"才有意义，
- *    现在的恒 1 表示"本阶段不判"。
- *
- *  这样做的好处：联调时发任意帧，屏上 0x1500-0x1508 的值**不会变**，
- *  应答里返回的就是屏上此刻真实显示的值。要验证"读的是不是 VP"，
- *  直接在屏上手动改这几个变量（或用 DGUS 指令 0x82 写），再发一帧，
- *  应答立刻跟着变 —— 这是最干净的验证方式。
- *
- *  【后续接业务流程时怎么加】
- *  1) 在这里恢复数据项遍历，把命令区写入 VmCmdSet()；
- *  2) 加回 DeviceHandler 的边沿检测，按命令字调流程状态机；
- *  3) 流程状态机改的是影子缓存，再由 VmFlushReport() 刷到 VP。
- *  三步做完整之后，屏侧才是 0x15xx 的唯一写入者，读影子才等价于读 VP。
+ *  【通信中断】
+ *      3s（宏 LINK_TIMEOUT_MS）内未收到合法请求帧 -> 置 VP 0x1510 = 1；
+ *      一旦收到合法帧立即清 0。
  *============================================================================*/
 
 
 /*------------------------------------------------------------------------------
- *  应答要回读的槽位数，以及它在 VP 里占的字数
- *
- *  【现场按"偶数递增"编址，一项占 4 字节，必须跳着取】
- *  DGUS 的 VP 按字编址，地址差 1 = 字节差 2。现场约定每个上报项占 4 字节：
- *      槽 0 -> 0x1500    槽 1 -> 0x1502    槽 2 -> 0x1504
- *  也就是说 0x1501 / 0x1503 是空着的保留字。
- *
- *  所以"读 5 个字再标 5 个地址"是错的 —— 那样第 2 项会读到 0x1501
- *  （空位，恒 0），而 0x1502 的真值会被当成第 3 项标到 0x1504 上。
- *  实测表现就是"值整体往后挪了一格"：置 0x1502，读出来跑到 0x1504；
- *  置 0x1504，读出来跑到 0x1508。这与"数据是 4 字节"完全是两回事。
- *
- *  正确做法：一次读回整段 10 个字（0x1500-0x1509），
- *  第 i 项取字节偏移 i*4 处的 2 字节。
- *  一次总线搬完，比读 5 次单字快，也不会读到半新半旧的值。
- *
- *  【地址与偏移的区别，别混】
- *      地址 = VM_REPORT_BASE + i * VM_REPORT_ADDR_STEP     （单位：字）
- *      偏移 = i * VM_REPORT_ADDR_STEP * 2                   （单位：字节）
- *  两者差一倍，混用就是上面那个"往后挪一格"的现象。
+ *  操作员控制状态：串口帧 ID 与 VP 字偏移（相对 0x1500）
+ *      ID 0x01 -> 0x1500 清洗状态
+ *      ID 0x03 -> 0x1504 发球阀状态
+ *      ID 0x04 -> 0x1506 收球阀状态
+ *      ID 0x05 -> 0x1508 控制方式
+ *  （0x1502 槽位已删除，所以这里不是连续 ID）
  *----------------------------------------------------------------------------*/
-#define REPLY_SLOT_COUNT        5       /* 0x1500 / 02 / 04 / 06 / 08 */
+#define STATUS_ITEM_COUNT       4
 
-/* 这 5 个槽在 VP 里跨越的字数：5 槽 x 2 字 = 10 字（20 字节） */
-#define REPLY_SPAN_WORDS        ((u16)REPLY_SLOT_COUNT * VM_REPORT_ADDR_STEP)
+#define ID_POINT_FIRST          0x65
+#define ID_POINT_LAST           0x69
+#define ID_REPORT_FIRST         0x6A
+#define ID_REPORT_LAST          0x6F
+#define ID_RTC_SET              0x80
+#define ID_STATE_CODE           0xA0
 
+#define LINK_TIMEOUT_MS         3000UL  /* Q3：屏侧 3s 无请求帧判通信中断 */
+#define STATUS_BLINK_MS         700UL   /* 0x1602/0x1604 位背景闪烁半周期 */
+#define BALL_STEP_MS            1000UL  /* 0x1600 小球动画左移周期 */
+#define RTC_POLL_MS             100UL   /* DGUS RTC 读取轮询 */
+#define RTC_RESEND_REPLIES      50U     /* 校时连续附带帧数（约 0.5s） */
 
-/*------------------------------------------------------------------------------
- *  每个槽在帧里携带的字节数
- *
- *  【为什么是 1 字节】
- *  `0x1500` 清洗状态、`0x1504`/`0x1506` 阀门状态、`0x1508` 运行方式(0-2)，
- *  取值都在 0-255 内，帧里带 1 字节就够。每项省 1 字节，整帧 32B -> 27B，
- *  10ms 周期下这是纯赚的带宽。
- *
- *  【VP 仍然占 2 字节，两个概念别混】
- *  DGUS 的 VP 是 16 位宽，帧里发 1 字节还是 2 字节**不改变 VP 布局**。
- *  组态里每槽依然占 4 字节（偶数编址、2 个字），`0x1501`/`0x1503` 仍是空位。
- *  这里改的只是"帧里带多少"，不是"VP 占多少"。
- *
- *  【1 字节时取哪一字节】
- *  屏上数值控件写入 1 时，VP 内存是 `00 01`（高字节在前），值在**低字节**。
- *  所以宽度 1 时取 `buf[i*4 + 1]`；取 `buf[i*4]` 拿到的是高字节（恒 0），
- *  发出去全是 0 —— 这个错看起来像"读不到 VP"，但实际是取错了字节。
- *
- *  【将来某项要 2 字节怎么办】
- *  把对应位置改成 2 就行，循环会自动改用 `buf[i*4]`（高字节在前）。
- *  典型场景：`0x1502` 若改传倒计时秒数 —— 清洗间隔 30 分钟 = 1800 秒，
- *  早就超过 1 字节的 255 上限，那时这一项必须设成 2。
- *
- *  【必须 code】
- *  放 xdata 会进 `?XD?INIT`，由 `C_STARTUP` 在 `sys_init()` 之前拷贝。
- *  那时 32KB RAM 还没映射，初值全部落空，读出来是随机残留
- *  （就是 docs 8.5 节那次实测：地址读成 38 9C 31 5A F8）。
- *----------------------------------------------------------------------------*/
-static const u8 code s_au8ReplyBytes[] =
+static const u8 code s_au8StatusId[STATUS_ITEM_COUNT] =
 {
-	1,      /* 槽 0 -> 0x1500 清洗状态       */
-	1,      /* 槽 1 -> 0x1502 倒计时/阶段    */
-	1,      /* 槽 2 -> 0x1504 发球阀状态     */
-	1,      /* 槽 3 -> 0x1506 收球阀状态     */
-	1       /* 槽 4 -> 0x1508 运行方式(0-2)  */
+	0x01, 0x03, 0x04, 0x05
 };
 
-
-/*------------------------------------------------------------------------------
- *  VP 读取缓冲
- *
- *  【必须 xdata 且不能定义时赋初值】
- *  T5L 的 32KB 数据 RAM 映射在 MOVX 0x8000+，要在 sys_init() 之后才可访问；
- *  带初值的话 Keil 会把它放进 ?XD?INIT，由 C_STARTUP 在 main() 之前拷贝，
- *  那时 RAM 还没映射，拷贝全部落空（见 docs 8.5 节的实测记录）。
- *  这里不需要初值，所以不写 "= {0}"。
- *----------------------------------------------------------------------------*/
-static xdata u8 s_au8VpBuf[REPLY_SPAN_WORDS * 2];
-
-
-/*------------------------------------------------------------------------------
- *  内部：读 VP 并组应答帧
- *
- *  帧结构（5 项，每项 1 字节数据）：
- *      A5 5A | 14 | 15 00 01 xx | 15 02 01 xx | 15 04 01 xx
- *                   | 15 06 01 xx | 15 08 01 xx | CRC_L CRC_H | 5A A5
- *      LEN = 0x14 = 20 = 5 项 x (地址2 + 长度1 + 数据1)
- *      整帧 27 字节，@115200 约 2.3ms（原来是 32 字节 / 2.8ms）
- *
- *  【数据字节序】
- *  宽度 2 时 sys_read_vp 塞进缓冲的就是"高字节在前"，与帧要求一致，不用交换。
- *  宽度 1 时取低字节（见 s_au8ReplyBytes 的说明），也不要交换 ——
- *  交换在这里没有意义，只会把值搬到高字节上去。
- *----------------------------------------------------------------------------*/
-static void SendReply(void)
+static const u8 code s_au8StatusWordOff[STATUS_ITEM_COUNT] =
 {
-	u16 u16Len;
-	u16 u16Addr;
-	u16 u16Byte;
-	u8  u8I;
-	u8  u8Bytes;
+	0, 4, 6, 8
+};
 
-	/* 一次总线占用读完 10 个字（0x1500-0x1509，共 20 字节）。
-	 * 第三个参数是**字数**，不是字节数：传 10 表示 20 字节。 */
-	VmReadReport(s_au8VpBuf, REPLY_SPAN_WORDS);
+/* 0x1500~0x1508 共 9 字 = 18 字节的大端 VP 快照 */
+static xdata u8 s_au8StatusVp[VM_STATUS_SPAN_WORDS * 2];
 
-	ProtocolReplyBegin();
+/* 点位/上报缓存：只在数值变化时写 VP，减少总线占用 */
+static xdata u8  s_au8PointCache[VM_INPUT_COUNT];
+static xdata u16 s_au16ReportCache[VM_REPORT_COUNT];
 
-	for (u8I = 0; u8I < REPLY_SLOT_COUNT; u8I++)
+/* 链路状态 */
+static u32 s_u32LastRxTick;
+static u8  s_bLinkLost;
+
+/* 流程状态显示 */
+static u8  s_u8StateCode;
+static u8  s_bStateValid;
+static u16 s_u16StatusWord;
+static u8  s_bBlinkOn;
+static u32 s_u32BlinkTick;
+
+/* 小球动画 */
+static u8  s_bBallActive;
+static u16 s_u16BallAnim;
+static u32 s_u32BallTick;
+
+/* 校时 */
+static u8  s_au8RtcRaw[8];
+static u8  s_au8RtcPrev[8];
+static u8  s_au8RtcSend[6];
+static u8  s_bRtcHasSent;
+static u8  s_bRtcPending;
+static u8  s_u8RtcResend;
+static u32 s_u32RtcPollTick;
+
+
+/*------------------------------------------------------------------------------
+ *  内部：状态码 -> 0x1602/0x1604 的位掩码
+ *      0x00 待机    -> bit0      0x01 发球阀开 -> bit1
+ *      0x02 发射小球 -> bit2     0x03 发球阀关 -> bit3
+ *      0x04 收球阀开 -> bit4     0x05 收回小球 -> bit5
+ *      0x06 收球阀关 -> bit6     0x07 流程间隔 -> bit8
+ *      （bit7 收球间隔当前无对应 0xA0 状态，预留）
+ *----------------------------------------------------------------------------*/
+static u16 StateBitMask(u8 u8Code)
+{
+	if (u8Code <= 6)
 	{
-		/* 地址按字推进（每槽 2 字），偏移按字节推进（每槽 4 字节）。
-		 * 这两个数差一倍，写错就是"值整体往后挪一格"。 */
-		u16Addr = (u16)(VM_REPORT_BASE + (u16)u8I * VM_REPORT_ADDR_STEP);
-		u16Byte = (u16)((u16)u8I * VM_REPORT_ADDR_STEP * 2);
-		u8Bytes = s_au8ReplyBytes[u8I];
+		return (u16)(1U << u8Code);
+	}
+	if (u8Code == 7)
+	{
+		return (u16)(1U << 8);
+	}
+	return 1U;
+}
 
-		if (u8Bytes == 1)
+
+/*------------------------------------------------------------------------------
+ *  内部：流程状态变化处理
+ *----------------------------------------------------------------------------*/
+static void OnStateCode(u8 u8Code)
+{
+	if (u8Code > 7)
+	{
+		return;
+	}
+	if ((s_bStateValid != 0) && (u8Code == s_u8StateCode))
+	{
+		return;
+	}
+
+	s_u8StateCode  = u8Code;
+	s_bStateValid  = 1;
+	s_u16StatusWord = StateBitMask(u8Code);
+	VmWriteStateCode(u8Code);
+
+	/* 进入新状态：立刻点亮该状态位背景，并重新开始 700ms 闪烁计时 */
+	s_bBlinkOn = 1;
+	ResetTimerCount(&s_u32BlinkTick);
+	VmWriteStatusBits(s_u16StatusWord);
+
+	/* 小球动画：发球阀开~收球阀关（状态 1~6）期间运行；
+	 * 待机/流程间隔/未知状态停止并复位到 0x0001。 */
+	if ((u8Code >= 1) && (u8Code <= 6))
+	{
+		if (s_bBallActive == 0)
 		{
-			/* 只发低字节：VP 是大端存储，值落在 buf[byte+1] 上 */
-			ProtocolReplyAdd(u16Addr, &s_au8VpBuf[u16Byte + 1], u8Bytes);
+			s_bBallActive = 1;
+			s_u16BallAnim = 0x0001;
+			VmWriteBallAnim(s_u16BallAnim);
+			ResetTimerCount(&s_u32BallTick);
 		}
-		else
+	}
+	else
+	{
+		if (s_bBallActive != 0)
 		{
-			/* 发满一个字：从高字节开始，正好是 VP 的原始顺序 */
-			ProtocolReplyAdd(u16Addr, &s_au8VpBuf[u16Byte], u8Bytes);
+			s_bBallActive = 0;
+			s_u16BallAnim = 0x0001;
+			VmWriteBallAnim(s_u16BallAnim);
+		}
+	}
+}
+
+
+/*------------------------------------------------------------------------------
+ *  内部：DGUS RTC 合法性检查（0x0010 读回 8 字节：年 月 日 周 时 分 秒 保留）
+ *----------------------------------------------------------------------------*/
+static u8 RtcIsValid(const u8 *p)
+{
+	/* 屏侧无掉电电池，上电后 DGUS RTC 通常是 2000-01-01 默认值；
+	 * 用年份下限过滤掉默认值，避免把 MCU 电池保持的正确时间冲掉。
+	 * 只有 HMI 校准页被写入合理年份后才允许下发。 */
+	if ((p[0] < 20) || (p[0] > 99))
+	{
+		return 0;
+	}
+	if ((p[1] < 1) || (p[1] > 12))
+	{
+		return 0;
+	}
+	if ((p[2] < 1) || (p[2] > 31))
+	{
+		return 0;
+	}
+	if ((p[4] > 23) || (p[5] > 59) || (p[6] > 59))
+	{
+		return 0;
+	}
+	return 1;
+}
+
+
+/*------------------------------------------------------------------------------
+ *  内部：每 100ms 读 DGUS RTC，判断是否被 HMI 修改
+ *----------------------------------------------------------------------------*/
+static void RtcPollProcess(void)
+{
+	u8 i;
+	u8 bTrigger;
+	u8 u8ExpectSec;
+
+	VmReadRtc(s_au8RtcRaw);
+	if (!RtcIsValid(s_au8RtcRaw))
+	{
+		return;
+	}
+
+	bTrigger = 0;
+	if (s_bRtcHasSent == 0)
+	{
+		bTrigger = 1;       /* 上电后首次读到合法时间：下发一次 */
+	}
+	else
+	{
+		/* 年/月/日/时任意变化：判定为被修改 */
+		if ((s_au8RtcRaw[0] != s_au8RtcPrev[0]) ||
+		    (s_au8RtcRaw[1] != s_au8RtcPrev[1]) ||
+		    (s_au8RtcRaw[2] != s_au8RtcPrev[2]) ||
+		    (s_au8RtcRaw[4] != s_au8RtcPrev[4]))
+		{
+			bTrigger = 1;
+		}
+		else if (s_au8RtcRaw[5] != s_au8RtcPrev[5])
+		{
+			/* 分变化：正常跨分应为“秒从 59 左右回到 0、分 +1”；
+			 * 否则说明分被直接修改 */
+			if (!((s_au8RtcRaw[5] == (u8)((s_au8RtcPrev[5] + 1U) % 60U)) &&
+			      (s_au8RtcPrev[6] >= 57U) && (s_au8RtcRaw[6] <= 2U)))
+			{
+				bTrigger = 1;
+			}
+		}
+		else if (s_au8RtcRaw[6] != s_au8RtcPrev[6])
+		{
+			/* 秒变化：正常走时应为 prev+1；跳变说明时间被重设 */
+			u8ExpectSec = (u8)((s_au8RtcPrev[6] + 1U) % 60U);
+			if (s_au8RtcRaw[6] != u8ExpectSec)
+			{
+				bTrigger = 1;
+			}
 		}
 	}
 
-	u16Len = ProtocolReplyEnd();
+	for (i = 0; i < 8; i++)
+	{
+		s_au8RtcPrev[i] = s_au8RtcRaw[i];
+	}
 
+	if (bTrigger != 0)
+	{
+		s_au8RtcSend[0] = s_au8RtcRaw[0];   /* 年（2 位） */
+		s_au8RtcSend[1] = s_au8RtcRaw[1];   /* 月 */
+		s_au8RtcSend[2] = s_au8RtcRaw[2];   /* 日 */
+		s_au8RtcSend[3] = s_au8RtcRaw[4];   /* 时 */
+		s_au8RtcSend[4] = s_au8RtcRaw[5];   /* 分 */
+		s_au8RtcSend[5] = s_au8RtcRaw[6];   /* 秒 */
+		s_bRtcPending   = 1;
+		s_u8RtcResend   = RTC_RESEND_REPLIES;
+		s_bRtcHasSent   = 1;
+	}
+}
+
+
+/*------------------------------------------------------------------------------
+ *  内部：每 1ms 的界面/链路维护
+ *----------------------------------------------------------------------------*/
+static void DeviceUiTick1ms(void)
+{
+	/* 1. 3s 通信中断判定 */
+	if (s_bLinkLost == 0)
+	{
+		if (TimerIsTimeout(s_u32LastRxTick, LINK_TIMEOUT_MS) != 0)
+		{
+			s_bLinkLost = 1;
+			VmWriteLinkLost(1);
+		}
+	}
+
+	/* 2. 状态位背景闪烁：每 700ms 交替显示/清除当前状态位 */
+	if (TimerIsPeriod(&s_u32BlinkTick, STATUS_BLINK_MS) != 0)
+	{
+		s_bBlinkOn = (s_bBlinkOn != 0) ? 0 : 1;
+		VmWriteStatusBits((s_bBlinkOn != 0) ? s_u16StatusWord : 0);
+	}
+
+	/* 3. 小球动画：运行期间 1s 左移一次，bit15 后回 bit0 */
+	if (s_bBallActive != 0)
+	{
+		if (TimerIsPeriod(&s_u32BallTick, BALL_STEP_MS) != 0)
+		{
+			if (s_u16BallAnim == 0x8000U)
+			{
+				s_u16BallAnim = 0x0001;
+			}
+			else
+			{
+				s_u16BallAnim = (u16)(s_u16BallAnim << 1);
+			}
+			VmWriteBallAnim(s_u16BallAnim);
+		}
+	}
+
+	/* 4. 校时来源轮询 */
+	if (TimerIsPeriod(&s_u32RtcPollTick, RTC_POLL_MS) != 0)
+	{
+		RtcPollProcess();
+	}
+}
+
+
+/*------------------------------------------------------------------------------
+ *  内部：组应答并发送
+ *----------------------------------------------------------------------------*/
+static void SendReply(void)
+{
+	static idata u8 s_au8ItemBuf[8];
+	u8  u8I;
+	u8  u8B;
+	u8  u8Bytes;
+	u8  u8Subcode;
+	u8  u8Start;
+	u8  u8End;
+	u16 u16Len;
+	u16 u16OffByte;
+
+	/* 一次总线占用读 9 个字（0x1500~0x1508） */
+	VmReadStatusArea(s_au8StatusVp);
+
+	ProtocolReplyBegin();
+
+	/* ---- 1. 操作员控制状态：1 字节，取 VP 低字节 ---- */
+	for (u8I = 0; u8I < STATUS_ITEM_COUNT; u8I++)
+	{
+		u16OffByte = (u16)s_au8StatusWordOff[u8I] * 2U;
+		ProtocolReplyAdd(s_au8StatusId[u8I],
+		                 &s_au8StatusVp[u16OffByte + 1U], 1);
+	}
+
+	/* ---- 2. 校时 0x80（若有待发） ---- */
+	if (s_bRtcPending != 0)
+	{
+		ProtocolReplyAdd(ID_RTC_SET, s_au8RtcSend, 6);
+		if (s_u8RtcResend > 0)
+		{
+			s_u8RtcResend--;
+		}
+		if (s_u8RtcResend == 0)
+		{
+			s_bRtcPending = 0;
+		}
+	}
+
+	/* ---- 3. 待确认事件：配置数据 + 0xC8 子码 ---- */
+	if (ConfigManagerIsPending())
+	{
+		u8Subcode = ConfigManagerGetPendingSubcode();
+
+		if (u8Subcode == CFG_SUBCODE_CLEAN)
+		{
+			u8Start = 0;
+			u8End   = (u8)(VM_CONFIG_CLEAN_COUNT - 1U);     /* 0~12 */
+		}
+		else if (u8Subcode == CFG_SUBCODE_MODBUS)
+		{
+			u8Start = VM_CONFIG_CLEAN_COUNT;                /* 13 */
+			u8End   = (u8)(VM_CONFIG_COUNT - 1U);           /* 15 */
+		}
+		else
+		{
+			u8Start = 0;
+			u8End   = (u8)(VM_CONFIG_COUNT - 1U);           /* 0~15 */
+		}
+
+		for (u8I = u8Start; u8I <= u8End; u8I++)
+		{
+			u8Bytes = ConfigManagerItemBytes(u8I);
+			if (u8Bytes == 0)
+			{
+				continue;
+			}
+			for (u8B = 0; u8B < u8Bytes; u8B++)
+			{
+				s_au8ItemBuf[u8B] = ConfigManagerItemByte(u8I, u8B);
+			}
+			/* 配置项 ID：idx 0~15 -> 0x06~0x15 */
+			ProtocolReplyAdd((u8)(0x06U + u8I), s_au8ItemBuf, u8Bytes);
+		}
+
+		s_au8ItemBuf[0] = u8Subcode;
+		ProtocolReplyAdd(CFG_ID_EVENT_SAVE, s_au8ItemBuf, 1);
+	}
+
+	u16Len = ProtocolReplyEnd();
 	Uart2SendBuf(ProtocolReplyBuf(), u16Len);
 }
 
 
-/*------------------------------------------------------------------------------
- *  初始化
- *
- *  本阶段没有需要复位的状态（不维护命令边沿、不维护通信计时）。
- *  保留这个空函数是为了让 main.c 的初始化序列在接入业务流程后不用改。
- *----------------------------------------------------------------------------*/
 void DeviceHandlerInit(void)
 {
+	u8 i;
+
+	s_u32LastRxTick = GetCurTimerCount();
+	s_bLinkLost = 0;
+
+	s_u8StateCode  = 0;
+	s_bStateValid  = 0;
+	s_u16StatusWord = 1U;
+	s_bBlinkOn = 1;
+	ResetTimerCount(&s_u32BlinkTick);
+
+	s_bBallActive = 0;
+	s_u16BallAnim = 0x0001;
+	ResetTimerCount(&s_u32BallTick);
+
+	s_bRtcHasSent = 0;
+	s_bRtcPending = 0;
+	s_u8RtcResend = 0;
+	ResetTimerCount(&s_u32RtcPollTick);
+
+	for (i = 0; i < VM_INPUT_COUNT; i++)
+	{
+		s_au8PointCache[i] = 0xFF;
+	}
+	for (i = 0; i < VM_REPORT_COUNT; i++)
+	{
+		s_au16ReportCache[i] = 0xFFFF;
+	}
+	for (i = 0; i < 8; i++)
+	{
+		s_au8RtcRaw[i]  = 0;
+		s_au8RtcPrev[i] = 0;
+	}
+	for (i = 0; i < 6; i++)
+	{
+		s_au8RtcSend[i] = 0;
+	}
+
+	/* 上电给界面一个确定的初始显示：英文/中文状态显示 bit0（待机），
+	 * 小球复位到 0x0001；随后由 MCU 0xA0 状态覆盖。 */
+	VmWriteStatusBits(0x0001U);
+	VmWriteBallAnim(0x0001U);
+	VmWriteLinkLost(0);
+	VmWriteStateCode(0);
 }
 
 
 /*------------------------------------------------------------------------------
- *  处理一帧（主循环每 1ms 调用一次）
- *
- *  没有新帧时只做一次取帧判断就返回，开销可忽略，可以放心每毫秒调用。
+ *  内部：解析一个数据项并写 VP/内部状态
+ *----------------------------------------------------------------------------*/
+static void HandleItem(u8 u8Id, u8 u8Bytes, const u8 *pData)
+{
+	u8  u8Idx;
+	u16 u16Val;
+
+	if ((u8Id >= ID_POINT_FIRST) && (u8Id <= ID_POINT_LAST))
+	{
+		/* 点位状态：1 字节 -> VP 0x3500 + idx*2（变化才写） */
+		if (u8Bytes == 1U)
+		{
+			u8Idx = (u8)(u8Id - ID_POINT_FIRST);
+			u16Val = (u16)pData[0];
+			if (s_au8PointCache[u8Idx] != u16Val)
+			{
+				s_au8PointCache[u8Idx] = (u8)u16Val;
+				VmWriteInputPoint(u8Idx, pData[0]);
+			}
+		}
+	}
+	else if ((u8Id >= ID_REPORT_FIRST) && (u8Id <= ID_REPORT_LAST))
+	{
+		/* 运行上报：2 字节大端 -> VP 0x3510 + idx*2（变化才写） */
+		if (u8Bytes == 2U)
+		{
+			u8Idx = (u8)(u8Id - ID_REPORT_FIRST);
+			u16Val = ((u16)pData[0] << 8) | (u16)pData[1];
+			if (s_au16ReportCache[u8Idx] != u16Val)
+			{
+				s_au16ReportCache[u8Idx] = u16Val;
+				VmWriteReportValue(u8Idx, u16Val);
+			}
+		}
+	}
+	else if (u8Id == ID_STATE_CODE)
+	{
+		/* 设备流程状态：1 字节，驱动 0x1600/0x1602/0x1604 */
+		if (u8Bytes == 1U)
+		{
+			OnStateCode(pData[0]);
+		}
+	}
+	else if (u8Id == CFG_ID_EVENT_ACK)
+	{
+		/* MCU 保存确认：同子码则清除待确认事件 */
+		if (u8Bytes == 1U)
+		{
+			ConfigManagerOnAck(pData[0]);
+		}
+	}
+}
+
+
+/*------------------------------------------------------------------------------
+ *  每 1ms 调用：界面/链路维护 -> 取帧 -> 解析 -> 应答
  *----------------------------------------------------------------------------*/
 void DeviceHandlerProcess(void)
 {
 	const u8 *pFrame;
+	const u8 *pData;
 	u8  u8PayloadLen;
+	u8  u8Pos;
+	u8  u8Next;
+	u8  u8Id;
+	u8  u8Bytes;
 
-	/* ---- 1. 取帧 ----
-	 * ProtocolPoll 返回非 0 表示：
-	 *     帧头对 + 长度合法 + CRC 通过 + 帧尾对 + 帧内无超时
-	 * 四个条件全部满足。所以"能走到这里"本身就是对整帧的验收。 */
+	/* 与是否收到帧无关的周期维护：断链标志、闪烁、动画、校时轮询 */
+	DeviceUiTick1ms();
+
 	pFrame = ProtocolPoll(&u8PayloadLen);
 	if (pFrame == 0)
 	{
 		return;
 	}
 
-	/* ---- 2. 数据区长度下限检查 ----
-	 * 至少要有 1 个数据项的项头（地址 2 字节 + 长度 1 字节）。
-	 * 不满足说明对端组帧有问题（或者发的是 5A A5 00 ... 这种空帧），
-	 * 这种帧不应答：应答了等于告诉主机"我接受了"，会掩盖对端的 bug。
-	 * 注意这里只看"长度够不够"，不看数据项的地址和内容。 */
+	/* 至少要有 1 个数据项头（ID + 长度 = 2 字节） */
 	if (u8PayloadLen < PROTO_ITEM_MIN)
 	{
 		return;
 	}
 
-	/* ---- 3. 组应答 ----
-	 * 不看 pFrame 的内容，只承认"收到了一帧"。 */
+	/* 收到合法请求帧：刷新心跳并清除通信中断标志 */
+	s_u32LastRxTick = GetCurTimerCount();
+	if (s_bLinkLost != 0)
+	{
+		s_bLinkLost = 0;
+		VmWriteLinkLost(0);
+	}
+
+	u8Pos = 0;
+	while (ProtocolItemNext(pFrame, u8PayloadLen, u8Pos,
+	                        &u8Id, &u8Bytes, &pData, &u8Next) != 0)
+	{
+		HandleItem(u8Id, u8Bytes, pData);
+		u8Pos = u8Next;
+	}
+
+	/* 无论请求里带的是点位状态、上报、状态码还是 E4 确认，都必须应答（一问一答 + 心跳） */
 	SendReply();
 }
 
 
-/*------------------------------------------------------------------------------
- *  通信存活判定
- *
- *  【本阶段不做判定，恒返回 1】
- *  阈值定多少取决于业务：10ms 一问一答时 200ms 无帧就该报警；
- *  但如果以后改成"有事件才发"的低频模式，200ms 会疯狂误报。
- *  现在流程还没定，先不引入这个常量，避免以后改阈值时漏改这里。
- *
- *  接入报警界面时改成：记录最近一次收到合法帧的 GetTick()，
- *  与本刻做差值，超过阈值返回 0。
- *----------------------------------------------------------------------------*/
 u8 DeviceHandlerIsLinkAlive(void)
 {
-	return 1;
+	return (s_bLinkLost == 0) ? 1 : 0;
 }

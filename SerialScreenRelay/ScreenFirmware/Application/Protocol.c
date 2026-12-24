@@ -241,12 +241,13 @@ const u8 *ProtocolPoll(u8 *pPayloadLen)
 /*------------------------------------------------------------------------------
  *  遍历数据项
  *
- *  数据项格式 {地址H, 地址L, 长度, 数据[长度]}
- *  格式校验做全：地址不限（由上层判断合法性），但长度必须是偶数非零，
- *  且不能超出余量 —— 长度错了继续往下走会把整帧拆成乱码。
+ *  数据项格式 {ID, 长度, 数据[长度]}，每项头固定 2 字节。
+ *  ID 是串口帧地址（1 字节），不是 VP 字地址。
+ *  长度不要求偶数，但必须非零、不超单项上限、且不超出本帧余量；
+ *  长度错了继续往下走会把整帧拆成乱码。
  *----------------------------------------------------------------------------*/
 u8 ProtocolItemNext(const u8 *pFrame, u8 u8PayloadLen, u8 u8Pos,
-                    u16 *pAddr, u8 *pBytes, const u8 **ppData, u8 *pNextPos)
+                    u8 *pId, u8 *pBytes, const u8 **ppData, u8 *pNextPos)
 {
 	const u8 *pItem;
 	u8  u8Left;
@@ -265,18 +266,18 @@ u8 ProtocolItemNext(const u8 *pFrame, u8 u8PayloadLen, u8 u8Pos,
 
 	pItem = pFrame + 3 + u8Pos;                 /* 数据区从帧第 3 字节开始 */
 
-	*pAddr  = ((u16)pItem[0] << 8) | (u16)pItem[1];
-	u8Bytes = pItem[2];
+	*pId    = pItem[0];
+	u8Bytes = pItem[1];
 
 	if ((u8Bytes == 0) ||
-	    ((u8Bytes & 0x01) != 0) ||
+	    (u8Bytes > PROTO_ITEM_MAX_DATA) ||
 	    (u8Bytes > (u8)(u8Left - PROTO_ITEM_MIN)))
 	{
 		return 0;                               /* 长度非法或越界 */
 	}
 
 	*pBytes   = u8Bytes;
-	*ppData   = &pItem[3];
+	*ppData   = &pItem[2];
 	*pNextPos = (u8)(u8Pos + PROTO_ITEM_MIN + u8Bytes);
 
 	return 1;
@@ -297,39 +298,28 @@ void ProtocolReplyBegin(void)
 
 /*------------------------------------------------------------------------------
  *  追加一个数据项
- *    u16Addr : VP 字地址（如 0x1500）
- *    pData   : 数据（高字节在前，与 VP 排列一致）
- *    u8Bytes : 字节数，必须为偶数
+ *    u8Id    : 串口帧地址 ID（1 字节，不是 VP 地址）
+ *    pData   : 数据（2 字节量高字节在前）
+ *    u8Bytes : 字节数，不要求偶数
  *
- *  返回 0 表示拒绝，上层应当把它当作编程错误处理（不要静默忽略，
- *  否则会出现"界面上某个值永远不刷新"却查不出原因的怪现象）。
+ *  返回 0 表示拒绝（长度为 0 / 超单项上限 / 超整帧 128 字节预算）。
  *----------------------------------------------------------------------------*/
-u8 ProtocolReplyAdd(u16 u16Addr, const u8 *pData, u8 u8Bytes)
+u8 ProtocolReplyAdd(u8 u8Id, const u8 *pData, u8 u8Bytes)
 {
 	u8 u8I;
 
-	/* 长度只要求"非 0 且不超单项上限"。
-	 *
-	 * 早先这里还要求 u8Bytes 必须为偶数（按 DGUS 的 16 位字对齐去想），
-	 * 那是把"VP 是 16 位宽"和"帧里该带几个字节"混为一谈了 —— 两者无关。
-	 * 协议的长度字段本来就是"纯数据字节数"，一个 bool 状态量带 1 字节完全合法，
-	 * 带 2 字节只是白烧总线。所以放开奇偶限制，宽度由调用方按项决定。
-	 *
-	 * 注意：本函数返回 0 时调用方不一定会检查（DeviceHandler 就没检查），
-	 * 所以这里放宽等于"少了一个静默丢项的入口"。 */
 	if ((u8Bytes == 0) || (u8Bytes > PROTO_ITEM_MAX_DATA))
 	{
 		return 0;
 	}
 
-	/* 预留 4 字节给 CRC + 帧尾，数据区不能顶满 */
-	if ((s_u16TxPos + PROTO_ITEM_MIN + u8Bytes + 4) > (PROTO_MAX_FRAME))
+	/* 预留 4 字节给 CRC + 帧尾，整帧不超过 PROTO_MAX_FRAME(128) */
+	if ((s_u16TxPos + PROTO_ITEM_MIN + u8Bytes + 4) > PROTO_MAX_FRAME)
 	{
 		return 0;
 	}
 
-	s_u8TxFrame[s_u16TxPos++] = (u8)(u16Addr >> 8);
-	s_u8TxFrame[s_u16TxPos++] = (u8)(u16Addr & 0x00FF);
+	s_u8TxFrame[s_u16TxPos++] = u8Id;
 	s_u8TxFrame[s_u16TxPos++] = u8Bytes;
 
 	for (u8I = 0; u8I < u8Bytes; u8I++)

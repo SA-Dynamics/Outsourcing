@@ -25,6 +25,9 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include "screen_link.h"
+#include "rtc.h"
+#include "device_io.h"
+#include "clean_process.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -57,53 +60,42 @@ void SystemClock_Config(void);
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
 /*==============================================================================
- *  阀门继电器输出（先做两路）
+ *  主循环调度
  *
- *  依据 docs/点位对照信息.txt：
- *      PC7 -> 发球阀继电器  <- HMI 0x1504 发球阀状态（应答 ID 0x03）
- *      PC6 -> 收球阀继电器  <- HMI 0x1506 收球阀状态（应答 ID 0x04）
+ *  - ScreenLinkProcess()    每 10ms 与串口屏问答（点位/上报/配置/校时/3s断链）
+ *  - DeviceIoProcess()      每 10ms 采样开关量输入（消抖）并驱动输出
+ *  - CleanProcessProcess()  每 10ms 跑清洗主流程状态机（自动/手动/停止）
  *
- *  PC6/PC7 已由 MX_GPIO_Init() 配成推挽输出（CubeMX 里引脚名是 K4/K3），
- *  这里只按屏下发的操作员状态写电平，不重复初始化引脚。
- *
- *  【电平极性】HMI 语义 0=关 / 1=开，这里默认 1 -> 高电平吸合。
- *  若驱动板为低电平有效，把 RELAY_ON_LEVEL 改成 GPIO_PIN_RESET 即可。
+ *  旧的“PC7 跟 0x1504、PC6 跟 0x1506 直驱”已移除（F2-10）：
+ *  现在阀的输出只由清洗状态机在运行开关 PC2=1 时决定，PC2=0 立即关阀。
  *============================================================================*/
-#define RELAY_LAUNCH_GPIO_PORT      GPIOC
-#define RELAY_LAUNCH_GPIO_PIN       GPIO_PIN_7      /* PC7 发球阀继电器 */
-#define RELAY_COLLECT_GPIO_PORT     GPIOC
-#define RELAY_COLLECT_GPIO_PIN      GPIO_PIN_6      /* PC6 收球阀继电器 */
-
-#define RELAY_ON_LEVEL              GPIO_PIN_SET
-#define RELAY_OFF_LEVEL             GPIO_PIN_RESET
-
-/* 通信中断失效策略：1 = 两路继电器全部断开（关阀）；0 = 保持最后状态
- * 注意：此前的"继电器咔哒/状态延迟 1s"根因是 USART2 RX DMA 被配成
- * DMA_CIRCULAR，链路一直解析旧帧导致连续超时；2026-12-17 已在 usart.c
- * 和 .ioc 中改为 DMA_NORMAL。链路正常后此处应保持 1，保留断链关阀保护。 */
-#define RELAY_FAILSAFE_OFF_ON_LOST  1
-
-static void ValveRelayApply(void)
+static void SyncPointInputsToLink(void)
 {
-  const ScreenStatus_t *pStatus = ScreenLinkGetStatus();
-  GPIO_PinState eLaunch;
-  GPIO_PinState eCollect;
+    uint8_t u8I;
 
-#if RELAY_FAILSAFE_OFF_ON_LOST
-  if (ScreenLinkIsUp() == 0U)
-  {
-    eLaunch  = RELAY_OFF_LEVEL;
-    eCollect = RELAY_OFF_LEVEL;
-  }
-  else
-#endif
-  {
-    eLaunch  = (pStatus->u8LaunchValveState != 0U) ? RELAY_ON_LEVEL : RELAY_OFF_LEVEL;
-    eCollect = (pStatus->u8CollectValveState != 0U) ? RELAY_ON_LEVEL : RELAY_OFF_LEVEL;
-  }
+    /* idx0~4 与串口帧 ID 0x65~0x69 一一对应 */
+    for (u8I = 0U; u8I < SCREEN_POINT_COUNT; u8I++)
+    {
+        ScreenLinkSetPointInput(u8I, DeviceIoGetInput(u8I));
+    }
+}
 
-  HAL_GPIO_WritePin(RELAY_LAUNCH_GPIO_PORT, RELAY_LAUNCH_GPIO_PIN, eLaunch);
-  HAL_GPIO_WritePin(RELAY_COLLECT_GPIO_PORT, RELAY_COLLECT_GPIO_PIN, eCollect);
+
+static void RefreshLinkReport(void)
+{
+    const CleanReport_t *pRpt;
+    ScreenLinkReport_t   sLinkRpt;
+
+    pRpt = CleanProcessGetReport();
+
+    sLinkRpt.u8StateCode             = pRpt->u8StateCode;
+    sLinkRpt.au16Report[0]           = pRpt->u16CountdownMin;   /* 0x6A */
+    sLinkRpt.au16Report[1]           = pRpt->u16LaunchCount;    /* 0x6B */
+    sLinkRpt.au16Report[2]           = pRpt->u16LaunchTime;     /* 0x6C */
+    sLinkRpt.au16Report[3]           = pRpt->u16IntervalSec;    /* 0x6D */
+    sLinkRpt.au16Report[4]           = pRpt->u16CollectTime;    /* 0x6E */
+    sLinkRpt.au16Report[5]           = pRpt->u16CleanTotal;     /* 0x6F */
+    ScreenLinkSetReport(&sLinkRpt);
 }
 /* USER CODE END 0 */
 
@@ -141,10 +133,21 @@ int main(void)
   MX_USART1_UART_Init();
   /* USER CODE BEGIN 2 */
 
+  /* RTC：LSE 32768Hz + VBAT 电池保持；屏侧无 RTC，校时由 0x80 下发。
+   * 必须在 MX_GPIO_Init()（PC14/PC15 已由 CubeMX 配成 LSE）之后调用。
+   * 若 LSE 起振失败会自动降级 LSI，不阻塞主流程。 */
+  MX_RTC_Init();
+
+  /* 输入采集/输出驱动：先建立安全状态（两阀关、报警灭、电源灯亮） */
+  DeviceIoInit();
+
   /* 启动与串口屏的一问一答链路：
    * 内部会启动 USART2 的 DMA 空闲接收，建立 10ms 调度节拍。
    * 必须在 MX_USART2_UART_Init() 之后调用。 */
   ScreenLinkInit(&huart2);
+
+  /* 清洗主流程状态机（上电先检查两阀关点位） */
+  CleanProcessInit();
 
   /* USER CODE END 2 */
 
@@ -156,13 +159,18 @@ int main(void)
 
     /* USER CODE BEGIN 3 */
 
-    /* 串口屏链路调度：非阻塞，内部按 10ms 周期组帧、发送、判超时。
-     * 通信结果通过 ScreenLinkGetStatus() / ScreenLinkIsUp() 取用。 */
+    /* 1. 串口屏链路调度（非阻塞，10ms 周期组帧/发送/判超时/3s断链） */
     ScreenLinkProcess();
 
-    /* 阀门继电器输出：PC7 跟 0x1504(发球阀)，PC6 跟 0x1506(收球阀)。
-     * 只有收到并校验通过的屏应答才会更新状态，本函数只做两次 GPIO 写。 */
-    ValveRelayApply();
+    /* 2. 开关量输入采样消抖 + 输出驱动 */
+    DeviceIoProcess();
+
+    /* 3. 清洗主流程状态机（根据运行开关/模式/点位推进） */
+    CleanProcessProcess();
+
+    /* 4. 把点位输入与运行快照送入链路，供下一帧上报屏 */
+    SyncPointInputsToLink();
+    RefreshLinkReport();
 
   /* USER CODE END 3 */
   }

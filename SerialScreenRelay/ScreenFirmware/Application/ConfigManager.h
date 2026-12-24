@@ -1,0 +1,54 @@
+#ifndef CONFIGMANAGER_H
+#define CONFIGMANAGER_H
+
+#include "sys.h"
+
+/*==============================================================================
+ *  ConfigManager.h  ——  配置参数保存/上电加载/事件待确认（屏侧）
+ *
+ *  配置区 16 项：
+ *      idx 0~12  -> VP 0x2002~0x201A（步长 2），清洗配置，串口帧 ID 0x06~0x12
+ *      idx 13~15 -> VP 0x2030/0x2032/0x2036，Modbus 配置，ID 0x13~0x15
+ *
+ *  触发：HMI 把 0x2054 写成 0x0D0D
+ *      1) 读当前配置 16 项
+ *      2) 立即写入屏内 NOR Flash
+ *      3) 清 0x2054
+ *      4) 置待发送事件（附带配置数据 + 0xC8 子码），持续到收到 MCU 同子码 0xE4
+ *
+ *  上电：
+ *      - 从 NOR Flash 拉取配置写回 VP（校验失败则保留组态默认值）
+ *      - 置待发送事件 C8=3（所有配置），首次收到 MCU 帧后的应答即带出，
+ *        同样持续到收到 E4=3
+ *============================================================================*/
+
+#define CFG_SUBCODE_CLEAN       1       /* 清洗配置数据 */
+#define CFG_SUBCODE_MODBUS      2       /* Modbus 配置数据 */
+#define CFG_SUBCODE_ALL         3       /* 所有配置数据 */
+
+#define CFG_ID_EVENT_SAVE       0xC8    /* 屏 -> MCU：保存事件 */
+#define CFG_ID_EVENT_ACK        0xE4    /* MCU -> 屏：保存确认 */
+
+/* 初始化（sys_init 之后、DeviceHandlerInit 之前调用） */
+void ConfigManagerInit(void);
+
+/* 每 1ms 调用一次；内部 100ms 轮询 0x2054 保存按钮 */
+void ConfigManagerProcess(void);
+
+/* 待发送事件查询（DeviceHandler 组应答时使用） */
+u8 ConfigManagerIsPending(void);
+u8 ConfigManagerGetPendingSubcode(void);
+
+/* 收到 MCU 的 0xE4 确认（DeviceHandler 解析到后调用） */
+void ConfigManagerOnAck(u8 u8Subcode);
+
+/* 待发送快照中第 idx 项的帧数据字节数（2 字节或 1 字节） */
+u8 ConfigManagerItemBytes(u8 u8Index);
+
+/* 第 idx 项帧数据的第 bytePos 字节（大端；0x2032 已映射为 1/2/3） */
+u8 ConfigManagerItemByte(u8 u8Index, u8 u8BytePos);
+
+/* 写 Flash 自检失败标志（第一阶段仅记录，供 HMI 后续弹窗使用） */
+u8 ConfigManagerFlashFailed(void);
+
+#endif

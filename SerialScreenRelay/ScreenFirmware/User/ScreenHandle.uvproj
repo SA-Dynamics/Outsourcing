@@ -426,6 +426,11 @@
               <FileType>1</FileType>
               <FilePath>..\Application\Timer.c</FilePath>
             </File>
+            <File>
+              <FileName>ConfigManager.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Application\ConfigManager.c</FilePath>
+            </File>
           </Files>
         </Group>
       </Groups>
