@@ -83,7 +83,7 @@ static void NorFlashWait(void)
 }
 
 
-static void NorFlashWrite(u32 u32Addr, u8 *pBuf, u16 u16Words)
+void ConfigFlashWrite(u32 u32Addr, u8 *pBuf, u16 u16Words)
 {
 	u8 i;
 
@@ -109,7 +109,7 @@ static void NorFlashWrite(u32 u32Addr, u8 *pBuf, u16 u16Words)
 }
 
 
-static void NorFlashRead(u32 u32Addr, u8 *pBuf, u16 u16Words)
+void ConfigFlashRead(u32 u32Addr, u8 *pBuf, u16 u16Words)
 {
 	u8 i;
 
@@ -154,14 +154,14 @@ static void ConfigSaveFlash(void)
 	s_au16FlashBuf[18] = u16Crc;
 	s_au16FlashBuf[19] = (u16)(~u16Crc);
 
-	NorFlashWrite(CFG_FLASH_ADDR, (u8 *)s_au16FlashBuf, CFG_FLASH_WORDS);
+	ConfigFlashWrite(CFG_FLASH_ADDR, (u8 *)s_au16FlashBuf, CFG_FLASH_WORDS);
 
 	/* 读回校验：写 Flash 属于低频关键操作，多花几毫秒换一个确定的结果 */
 	for (i = 0; i < CFG_FLASH_WORDS; i++)
 	{
 		s_au16FlashBuf[i] = 0;
 	}
-	NorFlashRead(CFG_FLASH_ADDR, (u8 *)s_au16FlashBuf, CFG_FLASH_WORDS);
+	ConfigFlashRead(CFG_FLASH_ADDR, (u8 *)s_au16FlashBuf, CFG_FLASH_WORDS);
 
 	for (i = 0; i < CFG_FLASH_WORDS; i++)
 	{
@@ -216,7 +216,7 @@ void ConfigManagerInit(void)
 		s_au16FlashBuf[i] = 0;
 	}
 
-	NorFlashRead(CFG_FLASH_ADDR, (u8 *)s_au16FlashBuf, CFG_FLASH_WORDS);
+	ConfigFlashRead(CFG_FLASH_ADDR, (u8 *)s_au16FlashBuf, CFG_FLASH_WORDS);
 
 	bFlashOk = 0;
 	if ((s_au16FlashBuf[0] == CFG_FLASH_MAGIC) &&

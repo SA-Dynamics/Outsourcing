@@ -48,7 +48,14 @@ u8 ConfigManagerItemBytes(u8 u8Index);
 /* 第 idx 项帧数据的第 bytePos 字节（大端；0x2032 已映射为 1/2/3） */
 u8 ConfigManagerItemByte(u8 u8Index, u8 u8BytePos);
 
-/* 写 Flash 自检失败标志（第一阶段仅记录，供 HMI 后续弹窗使用） */
+/* 写 Flash 自检失败标志（第一阶段仅记录，供 HMI 后续弹窗用） */
 u8 ConfigManagerFlashFailed(void);
+
+/* T5L 内部 NOR Flash 读写（经 0xFF00 缓存区中转，供报警记录等其它模块复用）
+ *   u32Addr ：NOR 字地址（1 地址 = 2 字节，需为偶数）
+ *   u16Words：字数（须为偶数）；0xFF00~0xFFFF 缓存区不能被组态占用
+ *   pBuf    ：u8 缓冲（按字打包，高字节在前） */
+void ConfigFlashWrite(u32 u32Addr, u8 *pBuf, u16 u16Words);
+void ConfigFlashRead(u32 u32Addr, u8 *pBuf, u16 u16Words);
 
 #endif

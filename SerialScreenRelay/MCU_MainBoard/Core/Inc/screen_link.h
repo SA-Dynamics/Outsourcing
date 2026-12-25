@@ -17,17 +17,18 @@ extern "C" {
  *      每条 1 字节；
  *      运行上报：ID 0x6A~0x6F（2 字节）与 ID 0xA0 流程状态（1 字节），
  *      由 CleanProcess 运行快照提供；
+ *      当前 RTC 时间：ID 0x80（6 字节 年(0~99) 月 日 时 分 秒）；
  *      若有待发送的保存确认，再带 ID 0xE4（子码 1/2/3）。
  *  屏应答：
  *      始终带 4 个操作员控制状态 ID 0x01/0x03/0x04/0x05；
- *      若屏有待发送的校时：ID 0x80（6 字节 年 月 日 时 分 秒）；
+ *      屏侧时间校准确认后：ID 0x20~0x25（各 1 字节 年(0~99) 月 日 时 分 秒）；
  *      若有待确认保存事件，附带配置数据 ID 0x06~0x15 + ID 0xC8 子码。
  *
  *  【时序】115200，8N1（10 bit/字节）
- *      常规帧：请求约 52B(4.5ms) + 应答 22B(1.9ms) ≈ 6.4ms，10ms 周期够用。
- *      最大帧（上电同步/保存全部配置 + 校时）：
- *          请求 52B + 应答 91B ≈ 12.4ms + 屏侧处理
- *      因此超时窗口取 15ms；发送调度在"上一帧已结束"且距上次发送
+ *      常规帧：请求约 60B(5.2ms) + 应答 22B(1.9ms) ≈ 7.1ms，10ms 周期够用。
+ *      最大帧（上电同步/保存全部配置 + 屏侧校时 6 项）：
+ *          请求 60B + 应答约 100B ≈ 13.9ms + 屏侧处理
+ *      因此超时窗口取 25ms；发送调度在"上一帧已结束"且距上次发送
  *      >= 10ms 时进行 —— 常规帧仍严格 10ms，只有大帧当拍会略拉长，
  *      不会出现上一帧还在收、下一帧已经发出去的重叠。
  *
@@ -38,7 +39,7 @@ extern "C" {
 
 #define SCREEN_LINK_BAUD            115200U
 #define SCREEN_LINK_PERIOD_MS       10U
-#define SCREEN_LINK_TIMEOUT_MS      15U      /* 覆盖最大应答帧 + 屏侧处理余量 */
+#define SCREEN_LINK_TIMEOUT_MS      25U      /* 覆盖最大帧(60+100B≈14ms) + 屏侧处理余量 */
 #define SCREEN_LINK_COMM_TIMEOUT_MS 3000U    /* 通信中断判定：3s 无有效应答 */
 
 #define SCREEN_LINK_RX_BUF_SIZE     128U     /* 整帧上限 128 字节 */
@@ -77,7 +78,27 @@ extern "C" {
 #define SCREEN_ID_RPT_FIRST         0x6AU
 
 #define SCREEN_ID_STATE_CODE        0xA0U    /* 设备流程状态 0~7（1 字节） */
-#define SCREEN_ID_RTC_SET           0x80U    /* 屏 -> MCU：校时 6 字节 年月日时分秒 */
+
+/* 报警异常索引（2026-12-25）：MCU -> 屏 ID 0x90，1 字节，索引与屏侧文本一一对应：
+ *   1 Collect ball valve closing timeout   收球阀关点位异常
+ *   2 Collect ball valve opening timeout   收球阀开点位异常
+ *   3 Launch ball valve closing timeout    发球阀关点位异常
+ *   4 Launch ball valve opening timeout    发球阀开点位异常
+ * 只发一次：在请求帧里携带直到收到屏的应答帧（屏先处理完再应答，应答即确认），
+ * 收到后自动清除待发标志，不再连续发送；若应答丢失则下一帧自动重发一次。 */
+#define SCREEN_ID_ALARM_INDEX       0x90U
+#define SCREEN_ALARM_COLLECT_CLOSE  1U
+#define SCREEN_ALARM_COLLECT_OPEN   2U
+#define SCREEN_ALARM_LAUNCH_CLOSE   3U
+#define SCREEN_ALARM_LAUNCH_OPEN    4U
+
+/* RTC 相关（2026-12-24 定稿：屏无 RTC 硬件）：
+ *   MCU -> 屏 0x80：当前 RTC 时间，6 字节：年(0~99) 月 日 时 分 秒，每帧携带；
+ *   屏 -> MCU 0x20~0x25：HMI 校准后下发，各 1 字节依次为 年(0~99) 月 日 时 分 秒。 */
+#define SCREEN_ID_RTC_TIME          0x80U    /* MCU -> 屏：当前 RTC（6 字节） */
+#define SCREEN_ID_RTC_SET_FIRST     0x20U    /* 屏 -> MCU：校时首项（年） */
+#define SCREEN_ID_RTC_SET_LAST      0x25U    /* 屏 -> MCU：校时末项（秒） */
+#define SCREEN_ID_RTC_SET_COUNT     6U
 
 #define SCREEN_SUBCODE_CLEAN        1U
 #define SCREEN_SUBCODE_MODBUS       2U
@@ -163,7 +184,13 @@ uint8_t  ScreenLinkGetPointInput(uint8_t u8Index);
 /* 设置每帧上报的运行快照（由主循环在每次发帧前刷新） */
 void ScreenLinkSetReport(const ScreenLinkReport_t *pReport);
 
-/* 取出待写入 RTC 的校时数据（6 字节：年月日时分秒）；返回 1=有，0=无 */
+/* 上报一次报警异常索引（1~4，见 SCREEN_ALARM_xxx）：主循环上下文调用。
+ * 内部置待发标志，请求帧携带 0x90，直到收到屏应答帧后自动清除（只发一次）；
+ * 若通信中断则保持待发，恢复后补发。 */
+void ScreenLinkNotifyAlarm(uint8_t u8AlarmIndex);
+
+/* 取出屏侧 0x20~0x25 下发的待写入 RTC 校时数据（6 字节：年(0~99) 月 日 时 分 秒）；
+ * 返回 1=有，0=无（主循环上下文调用，ISR 侧收齐 6 项后置 pending） */
 uint8_t ScreenLinkTakeRtcSet(uint8_t *pOut6);
 
 /* 状态查询 */

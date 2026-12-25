@@ -15,7 +15,18 @@
  *          -> COLLECT_OPEN -> COLLECT_HOLD -> COLLECT_CLOSE
  *          -> INTERVAL(倒计时，仅自动) -> 下一轮 LAUNCH_OPEN
  *
- *      任何到位超时 -> FAULT（两阀断开、报警输出；运行开关打到停止后清除）
+ *      任何到位超时 -> ST_FAULT（两阀断开、报警输出、记录报警码并置“需复位”标志）
+ *
+ *  【报警复位子状态机 F1（2026-12-25 定稿：F1-0 默认方案）】
+ *      - 入口：ST_FAULT 后操作员把 PC2 打到停止 -> 清故障回 STANDBY（“需复位”标志保留）；
+ *              再打到运行 -> 先按上次报警类型执行复位自检，而不是直接起流程；
+ *      - 开点位异常（F1-1，左半幅）：关阀→查关点位→开阀→查开点位→关阀→查关点位→完成；
+ *      - 关点位异常（F1-2，右半幅）：开阀→查开点位→关阀→查关点位→完成；
+ *      - 每步超时沿用该阀配置 0x2014(发球阀30s)/0x2016(收球阀35s)；
+ *      - 任一步未检测到预期点位 -> 转 ST_FAULT 锁存（“持续报警需检修”），报警码按失败点位更新；
+ *      - 复位期间报警输出保持、运行信号熄灭，HMI 按钮/模式切换一律不生效（互锁 F1-3）；
+ *      - 复位成功 -> 清报警码与“需复位”标志，回 STANDBY，按当前模式继续（自动则立即起首轮）；
+ *      - 复位中途 PC2 打到停止 / 通信中断 -> 立即关阀回 STANDBY，“需复位”标志保留，下次运行重试。
  *
  *  定时都基于 HAL_GetTick()（1ms），比较一律用差值，天数为 u32 回绕安全。
  *============================================================================*/
@@ -37,7 +48,10 @@ typedef enum
     ST_COLLECT_HOLD,
     ST_COLLECT_CLOSE,
     ST_INTERVAL,
-    ST_FAULT
+    ST_FAULT,
+    ST_RST_CLOSE_A,     /* 复位第1步（仅开点位异常）：关阀 -> 等关点位 */
+    ST_RST_OPEN,        /* 复位：开阀 -> 等开点位 */
+    ST_RST_CLOSE_B      /* 复位末步：关阀 -> 等关点位 -> 复位完成 */
 } CleanState_e;
 
 /* 运行模式（与 SCREEN_ID_RUN_MODE 一致） */
@@ -66,6 +80,11 @@ static uint16_t s_u16CleanTotal;
 static uint16_t s_u16LastLaunchTime;
 static uint16_t s_u16LastCollectTime;
 static CleanReport_t s_report;
+
+/* 报警与复位（F1） */
+static uint8_t  s_u8FaultCode;          /* 最近一次报警码 CP_FLT_xxx */
+static uint8_t  s_u8NeedReset;          /* 1 = 下次启动先执行复位自检子状态机 */
+static uint8_t  s_u8RstValve;           /* 复位对象：0 发球阀 / 1 收球阀 */
 
 
 /*------------------------------------------------------------------------------
@@ -101,6 +120,48 @@ static uint16_t CpCollectTimeoutSec(void)
 static uint8_t CpIsBusyState(uint8_t u8State)
 {
     return ((u8State >= ST_LAUNCH_OPEN) && (u8State <= ST_COLLECT_CLOSE)) ? 1U : 0U;
+}
+
+
+/* 是否处于报警复位自检子状态机（F1） */
+static uint8_t CpIsResetState(uint8_t u8State)
+{
+    return ((u8State >= ST_RST_CLOSE_A) && (u8State <= ST_RST_CLOSE_B)) ? 1U : 0U;
+}
+
+
+/* 报警码 -> 阀：0 发球阀 / 1 收球阀；开点位异常=1 / 关点位异常=0 */
+static uint8_t CpFaultIsCollect(uint8_t u8Code)
+{
+    return ((u8Code == CP_FLT_COLLECT_OPEN) || (u8Code == CP_FLT_COLLECT_CLOSE)) ? 1U : 0U;
+}
+
+
+static uint8_t CpFaultIsOpen(void)
+{
+    return ((s_u8FaultCode == CP_FLT_LAUNCH_OPEN) ||
+            (s_u8FaultCode == CP_FLT_COLLECT_OPEN)) ? 1U : 0U;
+}
+
+
+/* 复位对象阀的到位点位/超时（发球阀 0x2014、收球阀 0x2016） */
+static uint8_t CpRstValveOpenSeen(void)
+{
+    return (s_u8RstValve == 0U) ? DeviceIoGetInput(DIO_IN_LAUNCH_OPEN)
+                                : DeviceIoGetInput(DIO_IN_COLLECT_OPEN);
+}
+
+
+static uint8_t CpRstValveClosedSeen(void)
+{
+    return (s_u8RstValve == 0U) ? DeviceIoGetInput(DIO_IN_LAUNCH_CLOSED)
+                                : DeviceIoGetInput(DIO_IN_COLLECT_CLOSED);
+}
+
+
+static uint32_t CpRstTimeoutMs(void)
+{
+    return ((s_u8RstValve == 0U) ? CpLaunchTimeoutSec() : CpCollectTimeoutSec()) * 1000UL;
 }
 
 
@@ -155,8 +216,35 @@ static void CpEnterStandby(void)
 }
 
 
-static void CpEnterFault(void)
+/* 报警码 -> 屏侧 0x90 报警索引（屏报警文本索引，见 screen_link.h）
+ *   1 收球阀关 / 2 收球阀开 / 3 发球阀关 / 4 发球阀开 */
+static uint8_t CpFaultToAlarmIndex(uint8_t u8Code)
 {
+    switch (u8Code)
+    {
+    case CP_FLT_COLLECT_CLOSE: return SCREEN_ALARM_COLLECT_CLOSE;
+    case CP_FLT_COLLECT_OPEN:  return SCREEN_ALARM_COLLECT_OPEN;
+    case CP_FLT_LAUNCH_CLOSE:  return SCREEN_ALARM_LAUNCH_CLOSE;
+    case CP_FLT_LAUNCH_OPEN:   return SCREEN_ALARM_LAUNCH_OPEN;
+    default:                   return 0U;
+    }
+}
+
+
+static void CpEnterFault(uint8_t u8Code)
+{
+    uint8_t u8Alarm;
+
+    s_u8FaultCode = u8Code;
+    s_u8NeedReset = 1U;                 /* 下次 PC2 打到运行先走复位自检 */
+
+    /* 通知屏记录一条报警（ID 0x90）：链路侧只发一次，收到屏应答即停 */
+    u8Alarm = CpFaultToAlarmIndex(u8Code);
+    if (u8Alarm != 0U)
+    {
+        ScreenLinkNotifyAlarm(u8Alarm);
+    }
+
     DeviceIoSetValve(0U, 0U);
     DeviceIoSetRunSignal(0U);
     CpEnterState(ST_FAULT);
@@ -186,6 +274,9 @@ void CleanProcessInit(void)
     s_u16CountdownSec     = 0U;
     s_u32LastRunTick      = HAL_GetTick();
     s_u8ActiveMode        = 0xFFU;
+    s_u8FaultCode         = CP_FLT_NONE;
+    s_u8NeedReset         = 0U;
+    s_u8RstValve          = 0U;
     s_u32HoldStartTick    = s_u32LastRunTick;
     s_u32CountdownTick    = s_u32LastRunTick;
     CpResetManualTimers();
@@ -258,12 +349,11 @@ void CleanProcessProcess(void)
     }
 
     /* ---- 2. 通信中断（3s）：终止自动/手动动作，保证安全 ---- */
-    if ((u8CommLost != 0U) && (CpIsBusyState(s_u8State) != 0U))
+    if ((u8CommLost != 0U) && ((CpIsBusyState(s_u8State) != 0U) ||
+                               (s_u8State == ST_INTERVAL) ||
+                               (CpIsResetState(s_u8State) != 0U)))
     {
-        CpEnterStandby();
-    }
-    if ((u8CommLost != 0U) && (s_u8State == ST_INTERVAL))
-    {
+        /* 复位中途断链：关阀回待机，“需复位”标志保留，下次运行重试 */
         CpEnterStandby();
     }
 
@@ -287,7 +377,7 @@ void CleanProcessProcess(void)
         else if ((uint32_t)(u32Now - s_u32StateTick) >=
                  ((uint32_t)CpLaunchTimeoutSec() * 1000UL))
         {
-            CpEnterFault();
+            CpEnterFault(CP_FLT_LAUNCH_CLOSE);
         }
         break;
 
@@ -300,12 +390,31 @@ void CleanProcessProcess(void)
         else if ((uint32_t)(u32Now - s_u32StateTick) >=
                  ((uint32_t)CpCollectTimeoutSec() * 1000UL))
         {
-            CpEnterFault();
+            CpEnterFault(CP_FLT_COLLECT_CLOSE);
         }
         break;
 
     case ST_STANDBY:
         DeviceIoSetRunSignal(0U);
+
+        /* 上次故障后的首次运行：先按报警类型执行复位自检（F1），
+         * 期间不响应手动按钮、不启动自动流程 */
+        if ((u8RunSwitch != 0U) && (u8CommLost == 0U) && (s_u8NeedReset != 0U))
+        {
+            s_u8RstValve = CpFaultIsCollect(s_u8FaultCode);
+            if (CpFaultIsOpen() != 0U)
+            {
+                /* 开点位异常（F1-1）：关阀->查关->开阀->查开->关阀->查关 */
+                CpEnterState(ST_RST_CLOSE_A);
+            }
+            else
+            {
+                /* 关点位异常（F1-2）：开阀->查开->关阀->查关 */
+                CpEnterState(ST_RST_OPEN);
+            }
+            break;
+        }
+
         if ((u8RunSwitch != 0U) && (u8CommLost == 0U) &&
             (s_u8ActiveMode == CP_MODE_MANUAL))
         {
@@ -328,14 +437,14 @@ void CleanProcessProcess(void)
                 ((uint32_t)(u32Now - s_u32ManLaunchTick) >=
                  ((uint32_t)CpLaunchTimeoutSec() * 1000UL)))
             {
-                CpEnterFault();
+                CpEnterFault(CP_FLT_LAUNCH_OPEN);
                 break;
             }
             if ((u8CmdC != 0U) && (DeviceIoGetInput(DIO_IN_COLLECT_OPEN) == 0U) &&
                 ((uint32_t)(u32Now - s_u32ManCollectTick) >=
                  ((uint32_t)CpCollectTimeoutSec() * 1000UL)))
             {
-                CpEnterFault();
+                CpEnterFault(CP_FLT_COLLECT_OPEN);
                 break;
             }
 
@@ -365,7 +474,7 @@ void CleanProcessProcess(void)
         else if ((uint32_t)(u32Now - s_u32StateTick) >=
                  ((uint32_t)CpLaunchTimeoutSec() * 1000UL))
         {
-            CpEnterFault();
+            CpEnterFault(CP_FLT_LAUNCH_OPEN);
         }
         break;
 
@@ -397,7 +506,7 @@ void CleanProcessProcess(void)
         else if ((uint32_t)(u32Now - s_u32StateTick) >=
                  ((uint32_t)CpLaunchTimeoutSec() * 1000UL))
         {
-            CpEnterFault();
+            CpEnterFault(CP_FLT_LAUNCH_CLOSE);
         }
         break;
 
@@ -411,7 +520,7 @@ void CleanProcessProcess(void)
         else if ((uint32_t)(u32Now - s_u32StateTick) >=
                  ((uint32_t)CpCollectTimeoutSec() * 1000UL))
         {
-            CpEnterFault();
+            CpEnterFault(CP_FLT_COLLECT_OPEN);
         }
         break;
 
@@ -453,7 +562,7 @@ void CleanProcessProcess(void)
         else if ((uint32_t)(u32Now - s_u32StateTick) >=
                  ((uint32_t)CpCollectTimeoutSec() * 1000UL))
         {
-            CpEnterFault();
+            CpEnterFault(CP_FLT_COLLECT_CLOSE);
         }
         break;
 
@@ -488,7 +597,62 @@ void CleanProcessProcess(void)
     case ST_FAULT:
         DeviceIoSetValve(0U, 0U);
         DeviceIoSetRunSignal(0U);
-        /* 故障锁存：只在运行开关打到停止（上面第 1 步）后清除 */
+        /* 故障锁存：只在运行开关打到停止（上面第 1 步）后清除；
+         * 清除后再次打到运行，先在 ST_STANDBY 走复位自检（s_u8NeedReset） */
+        break;
+
+    case ST_RST_CLOSE_A:
+        /* F1-1 第 1 步：关阀 -> 等关点位（失败按关点位异常锁存） */
+        DeviceIoSetValve(0U, 0U);
+        DeviceIoSetRunSignal(0U);
+        if (CpRstValveClosedSeen() != 0U)
+        {
+            CpEnterState(ST_RST_OPEN);
+        }
+        else if ((uint32_t)(u32Now - s_u32StateTick) >= CpRstTimeoutMs())
+        {
+            CpEnterFault((s_u8RstValve == 0U) ? CP_FLT_LAUNCH_CLOSE
+                                              : CP_FLT_COLLECT_CLOSE);
+        }
+        break;
+
+    case ST_RST_OPEN:
+        /* F1-1/F1-2：开阀 -> 等开点位（失败按开点位异常锁存） */
+        if (s_u8RstValve == 0U)
+        {
+            DeviceIoSetValve(1U, 0U);
+        }
+        else
+        {
+            DeviceIoSetValve(0U, 1U);
+        }
+        DeviceIoSetRunSignal(0U);
+        if (CpRstValveOpenSeen() != 0U)
+        {
+            CpEnterState(ST_RST_CLOSE_B);
+        }
+        else if ((uint32_t)(u32Now - s_u32StateTick) >= CpRstTimeoutMs())
+        {
+            CpEnterFault((s_u8RstValve == 0U) ? CP_FLT_LAUNCH_OPEN
+                                              : CP_FLT_COLLECT_OPEN);
+        }
+        break;
+
+    case ST_RST_CLOSE_B:
+        /* 复位末步：关阀 -> 等关点位 -> 复位完成（失败按关点位异常锁存） */
+        DeviceIoSetValve(0U, 0U);
+        DeviceIoSetRunSignal(0U);
+        if (CpRstValveClosedSeen() != 0U)
+        {
+            s_u8FaultCode = CP_FLT_NONE;
+            s_u8NeedReset = 0U;
+            CpEnterStandby();
+        }
+        else if ((uint32_t)(u32Now - s_u32StateTick) >= CpRstTimeoutMs())
+        {
+            CpEnterFault((s_u8RstValve == 0U) ? CP_FLT_LAUNCH_CLOSE
+                                              : CP_FLT_COLLECT_CLOSE);
+        }
         break;
 
     default:
@@ -498,8 +662,10 @@ void CleanProcessProcess(void)
 
     /* ---- 4. 输出与上报 ---- */
     DeviceIoSetRunSignal((CpIsBusyState(s_u8State) != 0U) ? 1U : 0U);
-    DeviceIoSetAlarm(((s_u8State == ST_FAULT) || (u8CommLost != 0U)) ? 1U : 0U);
-    DeviceIoSetLocalAlarm(((s_u8State == ST_FAULT) || (u8CommLost != 0U)) ? 1U : 0U);
+    DeviceIoSetAlarm(((s_u8State == ST_FAULT) || (CpIsResetState(s_u8State) != 0U) ||
+                      (u8CommLost != 0U)) ? 1U : 0U);
+    DeviceIoSetLocalAlarm(((s_u8State == ST_FAULT) || (CpIsResetState(s_u8State) != 0U) ||
+                           (u8CommLost != 0U)) ? 1U : 0U);
 
     s_report.u8StateCode     = CpStateToCode(s_u8State);
     s_report.u16CountdownMin = CpCountdownMinutes(s_u16CountdownSec);
@@ -526,4 +692,18 @@ uint8_t CleanProcessIsRunning(void)
 uint8_t CleanProcessIsFault(void)
 {
     return (s_u8State == ST_FAULT) ? 1U : 0U;
+}
+
+
+/* F1-3 报警码：CP_FLT_xxx，0=无；复位自检成功后清 0，供日志/HMI 备用 */
+uint8_t CleanProcessGetFaultCode(void)
+{
+    return s_u8FaultCode;
+}
+
+
+/* 是否处于报警复位自检（1=正在按流程图1复位） */
+uint8_t CleanProcessIsResetting(void)
+{
+    return CpIsResetState(s_u8State);
 }

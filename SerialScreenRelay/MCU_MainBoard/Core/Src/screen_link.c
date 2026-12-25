@@ -9,9 +9,10 @@
  *  【每 10ms 一次问答】
  *      MCU 请求：5 个点位检测（ID 0x65~0x69，各 1 字节）
  *                + 运行上报 0x6A~0x6F（各 2 字节）+ 0xA0 流程状态（1 字节）
+ *                + 当前 RTC 时间 0x80（6 字节 年(0~99) 月 日 时 分 秒）
  *                + 若有保存确认待发（ID 0xE4，1 字节子码）
  *      屏应答：4 个操作员控制状态（ID 0x01/0x03/0x04/0x05，各 1 字节）
- *                + 若有校时：ID 0x80（6 字节 年月日时分秒）
+ *                + 若有屏侧校时：ID 0x20~0x25（各 1 字节 年(0~99) 月 日 时 分 秒）
  *                + 若有保存事件：配置项（ID 0x06~0x15）+ ID 0xC8 子码
  *
  *  【配置保存的幂等处理】
@@ -68,13 +69,24 @@ static uint8_t s_au8PointInput[SCREEN_POINT_COUNT];
 /* 每帧上报的运行快照（由主循环刷新） */
 static ScreenLinkReport_t s_report;
 
-/* 中断 -> 主循环：待写入 RTC 的校时数据（6 字节 年 月 日 时 分 秒） */
-static volatile uint8_t s_au8RtcPending[6];
-static volatile uint8_t s_bRtcPending = 0U;
+/* 屏 -> MCU 校时：0x20~0x25 各 1 字节，收齐 6 项后交给主循环写 RTC
+ *   s_au8RtcSetRx   中断上下文逐项拼装缓冲
+ *   s_u8RtcSetMask  已收到的项位图（bit0=年 ... bit5=秒）
+ *   s_au8RtcSetPending / s_bRtcSetPending  收齐后的快照（中断 -> 主循环）
+ * 六项可能分在不同应答帧到达，凑齐 0x3F 才提交，避免时间被拆成两半。 */
+static volatile uint8_t s_au8RtcSetRx[6];
+static volatile uint8_t s_u8RtcSetMask = 0U;
+static volatile uint8_t s_au8RtcSetPending[6];
+static volatile uint8_t s_bRtcSetPending = 0U;
 
 /* 最近一次已写入 RTC 的校时值（屏会连续重发若干帧，相同值不重复写） */
 static uint8_t s_au8RtcLast[6];
 static uint8_t s_bRtcLastValid = 0U;
+
+/* 最近一次已上报给屏的 RTC 时间（年 0~99/月/日/时/分/秒）
+ * 0x80 仅在时间变化时携带（正常走时约每秒一次），避免每 10ms 帧重复带 6 字节。 */
+static uint8_t s_au8RtcSent[6];
+static uint8_t s_bRtcSentValid = 0U;
 
 /* 中断 -> 主循环：待处理的 C8 保存事件（带一份完整配置快照） */
 static volatile uint8_t  s_bEventPending = 0U;
@@ -84,6 +96,13 @@ static uint16_t s_au16SaveWork[SCREEN_CFG_COUNT];
 
 /* 主循环 -> 组帧：待发送的 E4 子码 */
 static uint8_t s_u8AckPending = 0U;
+
+/* 报警异常索引（ID 0x90）：待发索引（0=无）、本次请求是否已带上、是否在等应答确认
+ *   只发一次：请求带 0x90 后置 in-flight，收到屏应答帧即确认，清待发；
+ *   应答超时/丢失则待发保持，下一帧自动重发（屏侧 1s 内同索引去重）。 */
+static volatile uint8_t s_u8AlarmPending = 0U;
+static volatile uint8_t s_bAlarmInFlight = 0U;
+static uint8_t s_bAlarmAdded = 0U;
 
 static ScreenStatus_t   s_status;
 static ScreenLinkDiag_t s_diag;
@@ -129,7 +148,8 @@ static uint16_t BuildRequest(void)
     ScreenWriter_t writer;
     uint8_t u8I;
     uint8_t u8Val;
-    uint8_t au8Buf[2];
+    uint8_t u8RtcChanged;
+    uint8_t au8Buf[6];
     uint16_t u16Len;
     static const uint8_t s_au8RptId[SCREEN_ID_RPT_COUNT] =
     {
@@ -170,6 +190,50 @@ static uint16_t BuildRequest(void)
         return 0U;
     }
 
+    /* 当前 RTC 时间：ID 0x80，6 字节（年 0~99 / 月 / 日 / 时 / 分 / 秒）
+     * 屏侧无 RTC 硬件，靠 MCU 送时间作为校准页加载初值与最近时间缓存。
+     * 2026-12-24 定稿：仅当时间与上次上报不同（正常走时约每秒一次；
+     * 校时写入导致跳变时下一帧立即带上）才附加，其余帧省略以节省总线。
+     * 读取失败（极少）时省略本项，不阻塞其余数据。 */
+    if (RtcGetDateTime(&au8Buf[0], &au8Buf[1], &au8Buf[2],
+                       &au8Buf[3], &au8Buf[4], &au8Buf[5]) == 0U)
+    {
+        /* 不附加 0x80 */
+    }
+    else
+    {
+        u8RtcChanged = 0U;
+        if (s_bRtcSentValid == 0U)
+        {
+            u8RtcChanged = 1U;
+        }
+        else
+        {
+            for (u8I = 0U; u8I < 6U; u8I++)
+            {
+                if (s_au8RtcSent[u8I] != au8Buf[u8I])
+                {
+                    u8RtcChanged = 1U;
+                    break;
+                }
+            }
+        }
+
+        if (u8RtcChanged != 0U)
+        {
+            if (ScreenWriterAddItem(&writer,
+                                    SCREEN_ID_RTC_TIME, au8Buf, 6U) == 0U)
+            {
+                return 0U;
+            }
+            for (u8I = 0U; u8I < 6U; u8I++)
+            {
+                s_au8RtcSent[u8I] = au8Buf[u8I];
+            }
+            s_bRtcSentValid = 1U;
+        }
+    }
+
     /* 保存确认（若待发）：ID 0xE4，1 字节子码 */
     if (s_u8AckPending != 0U)
     {
@@ -180,6 +244,24 @@ static uint16_t BuildRequest(void)
         {
             return 0U;
         }
+    }
+
+    /* 报警异常索引（若待发）：ID 0x90，1 字节；只发一次，收到屏应答即清 */
+    if (s_u8AlarmPending != 0U)
+    {
+        u8Val = s_u8AlarmPending;
+        if (ScreenWriterAddItem(&writer,
+                                SCREEN_ID_ALARM_INDEX,
+                                &u8Val, 1U) == 0U)
+        {
+            s_bAlarmAdded = 0U;
+            return 0U;
+        }
+        s_bAlarmAdded = 1U;
+    }
+    else
+    {
+        s_bAlarmAdded = 0U;
     }
 
     u16Len = ScreenWriterEnd(&writer);
@@ -214,6 +296,9 @@ static void SendRequest(void)
         s_u32TxBusyTick = u32Now;
         s_bWaitingReply = 1U;
         s_u32TxTick     = u32Now;
+
+        /* 本帧是否带了 0x90（应答到达后据此确认屏已收到报警索引） */
+        s_bAlarmInFlight = s_bAlarmAdded;
 
         /* E4 是"本次保存完成"的一次性回应；若屏没收到，屏会继续发 C8，
          * MCU 收到重复 C8 后会再次置位并重发 E4。 */
@@ -263,8 +348,9 @@ static void ProcessConfigEvent(void)
 
 
 /*------------------------------------------------------------------------------
- *  处理中断侧上报的 0x80 校时事件（主循环上下文）
- *  6 字节：年(2 位) 月 日 时 分 秒；写入 RTC 并记录结果到 diag
+ *  处理中断侧上报的 0x20~0x25 校时事件（主循环上下文）
+ *  6 字节：年(0~99) 月 日 时 分 秒；写入 RTC 并记录结果到 diag
+ *  屏侧会连续重发同一组值若干帧：与上次写入值相同则跳过，避免走时回退。
  *----------------------------------------------------------------------------*/
 static void ProcessRtcEvent(void)
 {
@@ -378,12 +464,17 @@ void ScreenLinkInit(UART_HandleTypeDef *pHuart)
     s_bEventPending = 0U;
     s_u8EventSubcode = 0U;
     s_u8AckPending  = 0U;
-    s_bRtcPending   = 0U;
-    s_bRtcLastValid = 0U;
+    s_u8AlarmPending  = 0U;
+    s_bAlarmInFlight  = 0U;
+    s_bAlarmAdded     = 0U;
+    s_u8RtcSetMask   = 0U;
+    s_bRtcSetPending = 0U;
+    s_bRtcLastValid  = 0U;
     for (u8I = 0U; u8I < 6U; u8I++)
     {
-        s_au8RtcPending[u8I] = 0U;
-        s_au8RtcLast[u8I] = 0U;
+        s_au8RtcSetRx[u8I]      = 0U;
+        s_au8RtcSetPending[u8I] = 0U;
+        s_au8RtcLast[u8I]       = 0U;
     }
 
     u32Now          = HAL_GetTick();
@@ -416,6 +507,7 @@ void ScreenLinkProcess(void)
         ((uint32_t)(u32Now - s_u32TxTick) >= SCREEN_LINK_TIMEOUT_MS))
     {
         s_bWaitingReply    = 0U;
+        s_bAlarmInFlight   = 0U;    /* 应答超时：待发保持，下一帧重发 0x90 */
         s_diag.u8LastError = SCREEN_ERR_TIMEOUT;
 
         if (s_diag.u16Lost < 0xFFFFU)
@@ -560,16 +652,25 @@ void ScreenLinkOnRxEvent(uint16_t u16Size)
                 u8EventC8 = pData[0];
             }
         }
-        /* ---- 校时（屏 -> MCU）：6 字节 年 月 日 时 分 秒 ---- */
-        else if (u8Id == SCREEN_ID_RTC_SET)
+        /* ---- 校时（屏 -> MCU）：ID 0x20~0x25，各 1 字节，
+         *      依次为 年(0~99) 月 日 时 分 秒；收齐 6 项才提交 ---- */
+        else if ((u8Id >= SCREEN_ID_RTC_SET_FIRST) &&
+                 (u8Id <= SCREEN_ID_RTC_SET_LAST))
         {
-            if ((u8Bytes == 6U) && (s_bRtcPending == 0U))
+            if (u8Bytes == 1U)
             {
-                for (u8I = 0U; u8I < 6U; u8I++)
+                u8I = (uint8_t)(u8Id - SCREEN_ID_RTC_SET_FIRST);
+                s_au8RtcSetRx[u8I] = pData[0];
+                s_u8RtcSetMask |= (uint8_t)(1U << u8I);
+                if ((s_u8RtcSetMask == 0x3FU) && (s_bRtcSetPending == 0U))
                 {
-                    s_au8RtcPending[u8I] = pData[u8I];
+                    for (u8I = 0U; u8I < 6U; u8I++)
+                    {
+                        s_au8RtcSetPending[u8I] = s_au8RtcSetRx[u8I];
+                    }
+                    s_bRtcSetPending = 1U;
+                    s_u8RtcSetMask   = 0U;   /* 下一组校时重新累计 */
                 }
-                s_bRtcPending = 1U;
             }
         }
 
@@ -579,6 +680,14 @@ void ScreenLinkOnRxEvent(uint16_t u16Size)
     if (s_diag.u16RxOk < 0xFFFFU)
     {
         s_diag.u16RxOk++;
+    }
+
+    /* 收到合法应答帧 = 屏已处理完该请求（屏先处理全部项再应答）：
+     * 若该请求带了 0x90，说明屏已收到报警索引，清待发，后续帧不再携带 */
+    if (s_bAlarmInFlight != 0U)
+    {
+        s_bAlarmInFlight = 0U;
+        s_u8AlarmPending = 0U;
     }
 
     s_diag.u16Lost     = 0U;
@@ -637,19 +746,29 @@ void ScreenLinkSetReport(const ScreenLinkReport_t *pReport)
 }
 
 
+void ScreenLinkNotifyAlarm(uint8_t u8AlarmIndex)
+{
+    if ((u8AlarmIndex >= SCREEN_ALARM_COLLECT_CLOSE) &&
+        (u8AlarmIndex <= SCREEN_ALARM_LAUNCH_OPEN))
+    {
+        s_u8AlarmPending = u8AlarmIndex;
+    }
+}
+
+
 uint8_t ScreenLinkTakeRtcSet(uint8_t *pOut6)
 {
     uint8_t u8I;
 
-    if ((pOut6 == 0) || (s_bRtcPending == 0U))
+    if ((pOut6 == 0) || (s_bRtcSetPending == 0U))
     {
         return 0U;
     }
     for (u8I = 0U; u8I < 6U; u8I++)
     {
-        pOut6[u8I] = s_au8RtcPending[u8I];
+        pOut6[u8I] = s_au8RtcSetPending[u8I];
     }
-    s_bRtcPending = 0U;
+    s_bRtcSetPending = 0U;
     return 1U;
 }
 
