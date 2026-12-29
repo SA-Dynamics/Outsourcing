@@ -35,7 +35,16 @@
  *  【配置区】VP 0x2002~0x2036，点保存时写屏内 NOR Flash 并上报 MCU
  *      0x2002~0x201A 步长 2，共 13 项，串口帧 ID 0x06~0x12
  *      0x2030/0x2032/0x2036，共 3 项，串口帧 ID 0x13~0x15
- *      0x2054 保存按钮标志（写 0x0D0D 触发，C51 处理后清 0）
+ *      0x2032 Modbus 波特率是 4 字节变量（2 字，大端 32 位），
+ *              HMI 存原始值 9600/19200/115200（115200 超出 16 位，故占 4 字节）；
+ *              屏侧内部/Flash 只存索引 1/2/3，读 VP 时原始值 -> 索引、写 VP 时索引 -> 原始值。
+ *      0x2054 保存按钮标志（写 0x0D0D 触发，保存全部 16 项，C51 处理后清 0）
+ *      0x2052 串口设置保存确认（写 0x0D0D 触发，只保存 0x2030/0x2032/0x2036，C51 处理后清 0）
+ *
+ *  【485 波特率设置索引】VP 0x20A0（HMI 写 1/2/3，默认 1）
+ *      1 -> 9600 / 2 -> 19200 / 3 -> 115200
+ *      C51 每 100ms 读一次；索引变化（合法 1~3）时把对应原始值写入 0x2032（4 字节）。
+ *      上电由 ConfigManager 用 Flash 恢复的索引回写 0x20A0，保证选择框与实际一致。
  *
  *  【MCU -> 屏 点位状态】VP 0x3500 起，偶数递增，每项占 1 字
  *      0x3500/02/04/06/08 对应串口帧 ID 0x65~0x69
@@ -124,9 +133,20 @@
 #define VM_CONFIG_CLEAN_BASE    0x2002
 #define VM_CONFIG_CLEAN_COUNT   13      /* 0x2002~0x201A，步长 2 */
 #define VM_CONFIG_COUNT         16      /* 13 清洗 + 3 Modbus */
+#define VM_CONFIG_MODBUS_BAUD_IDX 14U   /* 0x2032，内部存索引 1/2/3 */
+#define VM_CONFIG_MODBUS_BAUD_VP  0x2032
 
-#define VM_SAVE_FLAG_VP         0x2054
+#define VM_BAUD_INDEX_VP        0x20A0  /* 485 波特率索引设置 1/2/3 */
+#define VM_BAUD_IDX_9600        1U
+#define VM_BAUD_IDX_19200       2U
+#define VM_BAUD_IDX_115200      3U
+
+#define VM_SAVE_FLAG_VP         0x2054  /* 保存全部（清洗 + Modbus） */
 #define VM_SAVE_FLAG_MAGIC      0x0D0D
+
+/* 串口设置保存确认：写 0x0D0D 只保存 0x2030/0x2032/0x2036（Modbus 三项） */
+#define VM_SERIAL_SAVE_FLAG_VP  0x2052
+#define VM_SERIAL_SAVE_FLAG_MAGIC 0x0D0D
 
 /* 英文报警页：8 页 × 每页 7 条 = 56 条
  *   第 p 页基地址 = 0x4000 + p*0x200 字（0x4000/0x4200/.../0x4E00）
@@ -186,12 +206,28 @@ void VmWriteSysRtc(const u8 *pTime6);
 /* 配置区第 idx 项（0~15）的 VP 地址 */
 u16  VmConfigAddr(u8 u8Index);
 
-/* 读/写配置区第 idx 项（1 个字） */
+/* 读/写配置区第 idx 项：
+ *   普通项 1 个字；idx=14（0x2032）是 4 字节变量（2 字，大端），
+ *   对外统一用“波特率索引 1/2/3”读写（原始值 9600/19200/115200 仅在 VP 里） */
 u16  VmReadConfigValue(u8 u8Index);
 void VmWriteConfigValue(u8 u8Index, u16 u16Value);
 
+/* 波特率索引(1/2/3) <-> 原始值(9600/19200/115200)；非法返回 0 */
+u32  VmBaudIndexToRate(u8 u8Index);
+u8   VmBaudRateToIndex(u32 u32Rate);
+
+/* 读/写 0x20A0 波特率设置索引（1 字） */
+u16  VmReadBaudIndexVp(void);
+void VmWriteBaudIndexVp(u16 u16Index);
+
+/* 按索引把对应原始值以 4 字节写入 0x2032（索引非法则不写） */
+void VmWriteBaudRateFromIndex(u8 u8Index);
+
 /* 清保存标志 0x2054 */
 void VmClearSaveFlag(void);
+
+/* 清串口设置保存标志 0x2052 */
+void VmClearSerialSaveFlag(void);
 
 /* 报警第 idx 条（0~55：第 idx/7 页第 idx%7 条）的 128 字节内容整条读/写
  *   VmWriteAlarmEntry   -> 英文页 0x4000 起（ASCII）

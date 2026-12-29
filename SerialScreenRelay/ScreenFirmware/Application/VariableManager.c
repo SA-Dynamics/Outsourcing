@@ -208,7 +208,7 @@ void VmWriteSysRtc(const u8 *pTime6)
  *  配置区地址映射
  *      0~12  -> 0x2002 + idx*2   （0x2002~0x201A）
  *      13    -> 0x2030
- *      14    -> 0x2032
+ *      14    -> 0x2032（4 字节，占 2 个连续字：0x2032 高字 / 0x2033 低字）
  *      15    -> 0x2036
  *----------------------------------------------------------------------------*/
 u16 VmConfigAddr(u8 u8Index)
@@ -235,6 +235,93 @@ u16 VmConfigAddr(u8 u8Index)
 }
 
 
+u32 VmBaudIndexToRate(u8 u8Index)
+{
+	if (u8Index == VM_BAUD_IDX_9600)
+	{
+		return 9600UL;
+	}
+	if (u8Index == VM_BAUD_IDX_19200)
+	{
+		return 19200UL;
+	}
+	if (u8Index == VM_BAUD_IDX_115200)
+	{
+		return 115200UL;
+	}
+	return 0UL;
+}
+
+
+u8 VmBaudRateToIndex(u32 u32Rate)
+{
+	if (u32Rate == 9600UL)
+	{
+		return VM_BAUD_IDX_9600;
+	}
+	if (u32Rate == 19200UL)
+	{
+		return VM_BAUD_IDX_19200;
+	}
+	if (u32Rate == 115200UL)
+	{
+		return VM_BAUD_IDX_115200;
+	}
+	return 0U;
+}
+
+
+/* 读 0x2032 的 4 字节原始波特率（2 字大端：高字在前） */
+static u32 VmReadBaudRateVp(void)
+{
+	static idata u16 s_au16Buf[2];
+
+	sys_read_vp(VM_CONFIG_MODBUS_BAUD_VP, (u8 *)s_au16Buf, 2);
+	return (((u32)s_au16Buf[0] << 16) | (u32)s_au16Buf[1]);
+}
+
+
+/* 写 0x2032 的 4 字节原始波特率（2 字大端：高字在前） */
+static void VmWriteBaudRateVp(u32 u32Rate)
+{
+	static idata u16 s_au16Buf[2];
+
+	s_au16Buf[0] = (u16)((u32Rate >> 16) & 0xFFFFUL);
+	s_au16Buf[1] = (u16)(u32Rate & 0xFFFFUL);
+	sys_write_vp(VM_CONFIG_MODBUS_BAUD_VP, (u8 *)s_au16Buf, 2);
+}
+
+
+void VmWriteBaudIndexVp(u16 u16Index)
+{
+	static idata u16 s_u16Val;
+
+	s_u16Val = u16Index;
+	sys_write_vp(VM_BAUD_INDEX_VP, (u8 *)&s_u16Val, 1);
+}
+
+
+u16 VmReadBaudIndexVp(void)
+{
+	static idata u16 s_u16Val;
+
+	sys_read_vp(VM_BAUD_INDEX_VP, (u8 *)&s_u16Val, 1);
+	return s_u16Val;
+}
+
+
+void VmWriteBaudRateFromIndex(u8 u8Index)
+{
+	u32 u32Rate;
+
+	u32Rate = VmBaudIndexToRate(u8Index);
+	if (u32Rate != 0UL)
+	{
+		VmWriteBaudRateVp(u32Rate);
+	}
+}
+
+
 u16 VmReadConfigValue(u8 u8Index)
 {
 	static idata u16 s_u16Val;
@@ -243,6 +330,12 @@ u16 VmReadConfigValue(u8 u8Index)
 	if (u8Index >= VM_CONFIG_COUNT)
 	{
 		return 0;
+	}
+
+	/* 0x2032 是 4 字节变量：读 2 字拼成 32 位原始值，再转成索引 1/2/3 */
+	if (u8Index == VM_CONFIG_MODBUS_BAUD_IDX)
+	{
+		return (u16)VmBaudRateToIndex(VmReadBaudRateVp());
 	}
 
 	u16Addr = VmConfigAddr(u8Index);
@@ -265,6 +358,13 @@ void VmWriteConfigValue(u8 u8Index, u16 u16Value)
 		return;
 	}
 
+	/* 0x2032：参数是索引 1/2/3，按对应原始值写 4 字节到 VP */
+	if (u8Index == VM_CONFIG_MODBUS_BAUD_IDX)
+	{
+		VmWriteBaudRateFromIndex((u8)u16Value);
+		return;
+	}
+
 	u16Addr = VmConfigAddr(u8Index);
 	if (u16Addr == 0)
 	{
@@ -282,6 +382,16 @@ void VmClearSaveFlag(void)
 	s_au8Zero[0] = 0;
 	s_au8Zero[1] = 0;
 	sys_write_vp(VM_SAVE_FLAG_VP, s_au8Zero, 1);
+}
+
+
+void VmClearSerialSaveFlag(void)
+{
+	static idata u8 s_au8Zero[2];
+
+	s_au8Zero[0] = 0;
+	s_au8Zero[1] = 0;
+	sys_write_vp(VM_SERIAL_SAVE_FLAG_VP, s_au8Zero, 1);
 }
 
 
