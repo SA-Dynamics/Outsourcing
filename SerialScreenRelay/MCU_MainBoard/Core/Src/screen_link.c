@@ -27,7 +27,7 @@
 /*------------------------------------------------------------------------------
  *  出厂配置（与 HMI 变量表默认值一致；Flash 有效时用 Flash 值覆盖）
  *----------------------------------------------------------------------------*/
-static const uint16_t s_au16DefaultCfg[SCREEN_CFG_COUNT] =
+static const uint32_t s_au32DefaultCfg[SCREEN_CFG_COUNT] =
 {
     30U,        /* 0 清洗流程间隔(分钟) */
     20U,        /* 1 阀门时间设定(秒) */
@@ -91,8 +91,8 @@ static uint8_t s_bRtcSentValid = 0U;
 /* 中断 -> 主循环：待处理的 C8 保存事件（带一份完整配置快照） */
 static volatile uint8_t  s_bEventPending = 0U;
 static volatile uint8_t  s_u8EventSubcode = 0U;
-static volatile uint16_t s_au16PendingCfg[SCREEN_CFG_COUNT];
-static uint16_t s_au16SaveWork[SCREEN_CFG_COUNT];
+static volatile uint32_t s_au32PendingCfg[SCREEN_CFG_COUNT];
+static uint32_t s_au32SaveWork[SCREEN_CFG_COUNT];
 
 /* 主循环 -> 组帧：待发送的 E4 子码 */
 static uint8_t s_u8AckPending = 0U;
@@ -121,7 +121,7 @@ static uint8_t CfgIdToIndex(uint8_t u8Id)
  *  Modbus 波特率索引 -> 实际波特率（1/2/3）
  *  返回 0 表示非法索引（暂不更新）
  *----------------------------------------------------------------------------*/
-static uint16_t DecodeBaudIndex(uint8_t u8Index)
+static uint32_t DecodeBaudIndex(uint8_t u8Index)
 {
     if (u8Index == 1U)
     {
@@ -328,11 +328,11 @@ static void ProcessConfigEvent(void)
     u8Subcode = s_u8EventSubcode;
     for (u8I = 0U; u8I < SCREEN_CFG_COUNT; u8I++)
     {
-        s_au16SaveWork[u8I] = s_au16PendingCfg[u8I];
+        s_au32SaveWork[u8I] = s_au32PendingCfg[u8I];
     }
     s_bEventPending = 0U;           /* 允许中断捕获下一帧重复的 C8 */
 
-    if (ScreenConfigSaveIfChanged(s_au16SaveWork) == 0U)
+    if (ScreenConfigSaveIfChanged(s_au32SaveWork) == 0U)
     {
         s_diag.u8ConfigSaveErr = 1U;
     }
@@ -436,17 +436,17 @@ void ScreenLinkInit(UART_HandleTypeDef *pHuart)
     ScreenConfigInit();
     if (ScreenConfigIsValid() != 0U)
     {
-        const uint16_t *pSaved = ScreenConfigGetSaved();
+        const uint32_t *pSaved = ScreenConfigGetSaved();
         for (u8I = 0U; u8I < SCREEN_CFG_COUNT; u8I++)
         {
-            s_status.au16Config[u8I] = pSaved[u8I];
+            s_status.au32Config[u8I] = pSaved[u8I];
         }
     }
     else
     {
         for (u8I = 0U; u8I < SCREEN_CFG_COUNT; u8I++)
         {
-            s_status.au16Config[u8I] = s_au16DefaultCfg[u8I];
+            s_status.au32Config[u8I] = s_au32DefaultCfg[u8I];
         }
     }
 
@@ -555,7 +555,7 @@ void ScreenLinkOnRxEvent(uint16_t u16Size)
     uint8_t  u8EventC8;
     uint8_t  u8I;
     uint8_t  u8Idx;
-    uint16_t u16Val;
+    uint32_t u32Val;
     uint16_t u16Expected;
 
     if ((u16Size == 0U) || (u16Size > SCREEN_LINK_RX_BUF_SIZE))
@@ -622,25 +622,25 @@ void ScreenLinkOnRxEvent(uint16_t u16Size)
             {
                 if (u8Idx < 12U)
                 {
-                    u16Val = (uint16_t)(((uint16_t)pData[0] << 8) | (uint16_t)pData[1]);
+                    u32Val = (((uint32_t)pData[0] << 8) | (uint32_t)pData[1]);
                 }
                 else
                 {
-                    u16Val = (uint16_t)pData[0];
+                    u32Val = (uint32_t)pData[0];
                 }
 
                 if (u8Idx == SCREEN_CFG_MODBUS_BAUD)
                 {
-                    /* 1/2/3 -> 9600/19200/115200；非法索引忽略，保持原值 */
-                    uint16_t u16Baud = DecodeBaudIndex((uint8_t)u16Val);
-                    if (u16Baud != 0U)
+                    /* 1/2/3 -> 9600/19200/115200（32 位存，115200 不溢出）；非法索引忽略，保持原值 */
+                    uint32_t u32Baud = DecodeBaudIndex((uint8_t)u32Val);
+                    if (u32Baud != 0UL)
                     {
-                        s_status.au16Config[u8Idx] = u16Baud;
+                        s_status.au32Config[u8Idx] = u32Baud;
                     }
                 }
                 else
                 {
-                    s_status.au16Config[u8Idx] = u16Val;
+                    s_status.au32Config[u8Idx] = u32Val;
                 }
             }
         }
@@ -702,7 +702,7 @@ void ScreenLinkOnRxEvent(uint16_t u16Size)
     {
         for (u8I = 0U; u8I < SCREEN_CFG_COUNT; u8I++)
         {
-            s_au16PendingCfg[u8I] = s_status.au16Config[u8I];
+            s_au32PendingCfg[u8I] = s_status.au32Config[u8I];
         }
         s_u8EventSubcode = u8EventC8;
         s_bEventPending  = 1U;
@@ -797,13 +797,13 @@ const ScreenLinkDiag_t *ScreenLinkGetDiag(void)
 }
 
 
-uint16_t ScreenLinkGetConfig(uint8_t u8Index)
+uint32_t ScreenLinkGetConfig(uint8_t u8Index)
 {
     if (u8Index >= SCREEN_CFG_COUNT)
     {
-        return 0U;
+        return 0UL;
     }
-    return s_status.au16Config[u8Index];
+    return s_status.au32Config[u8Index];
 }
 
 

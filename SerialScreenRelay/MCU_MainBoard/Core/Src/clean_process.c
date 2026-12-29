@@ -94,7 +94,7 @@ static uint16_t CpCfgSec(uint8_t u8Idx)
 {
     uint16_t u16Val;
 
-    u16Val = ScreenLinkGetConfig(u8Idx);
+    u16Val = (uint16_t)ScreenLinkGetConfig(u8Idx);
     if (u16Val > 36000U)
     {
         u16Val = 36000U;

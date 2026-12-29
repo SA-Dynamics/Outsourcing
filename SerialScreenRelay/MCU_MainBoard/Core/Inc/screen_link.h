@@ -128,8 +128,8 @@ extern "C" {
 
 /*------------------------------------------------------------------------------
  *  通信状态快照
- *  u8*State 是操作员在 HMI 上的控制意图；au16Config 是最近一次收到的配置。
- *  au16Config 默认值见 screen_link.c 的出厂配置表。
+ *  u8*State 是操作员在 HMI 上的控制意图；au32Config 是最近一次收到的配置。
+ *  au32Config 默认值见 screen_link.c 的出厂配置表（波特率 115200 需 32 位存）。
  *----------------------------------------------------------------------------*/
 typedef struct
 {
@@ -137,7 +137,7 @@ typedef struct
     uint8_t  u8LaunchValveState;    /* ID 0x03：发球阀状态 0关/1开 */
     uint8_t  u8CollectValveState;   /* ID 0x04：收球阀状态 0关/1开 */
     uint8_t  u8RunMode;             /* ID 0x05：控制方式 0远程/1手动/2自动 */
-    uint16_t au16Config[16];        /* 配置区（已解码） */
+    uint32_t au32Config[16];        /* 配置区（已解码；波特率 9600/19200/115200） */
 } ScreenStatus_t;
 
 
@@ -198,7 +198,7 @@ uint8_t  ScreenLinkIsUp(void);          /* 1=通信正常，0=通信中断（3s 
 uint8_t  ScreenLinkIsCommLost(void);    /* 1=通信中断（与 IsUp 相反） */
 const ScreenStatus_t *ScreenLinkGetStatus(void);
 const ScreenLinkDiag_t *ScreenLinkGetDiag(void);
-uint16_t ScreenLinkGetConfig(uint8_t u8Index);
+uint32_t ScreenLinkGetConfig(uint8_t u8Index);
 
 #ifdef __cplusplus
 }

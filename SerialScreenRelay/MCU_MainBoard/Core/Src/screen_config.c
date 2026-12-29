@@ -5,13 +5,13 @@
 /*==============================================================================
  *  screen_config.c  ——  MCU 侧配置参数持久化（STM32F401RC 内部 Flash）
  *
- *  【Flash 布局】
+ *  【Flash 布局 v2】
  *  扇区 5 起始地址 0x08020000（STM32F401xC 256KB 的最后 128KB 扇区）。
- *  写入 11 个 32 位字：
+ *  写入 19 个 32 位字：
  *      word0     魔数 0x53435231 ("SCR1")
  *      word1     (版本<<16) | 项数(16)
- *      word2~9   16 项配置，每字打包 2 项（低 16 位 = 偶数项，高 16 位 = 奇数项）
- *      word10    CRC16(低16) | (~CRC16)(高16)，范围 word0~word9 共 40 字节
+ *      word2~17  16 项配置，每项 1 个 32 位字（波特率 115200 超过 16 位，必须 32 位存）
+ *      word18    CRC16(低16) | (~CRC16)(高16)，范围 word0~word17 共 72 字节
  *
  *  【功耗/寿命】只有配置确实变化才擦写；屏侧因应答丢失重复发 C8 时，
  *  比较相同直接返回，不擦 Flash。
@@ -20,13 +20,13 @@
 #define SCREEN_CFG_FLASH_ADDR       0x08020000UL
 #define SCREEN_CFG_FLASH_SECTOR     FLASH_SECTOR_5
 #define SCREEN_CFG_MAGIC            0x53435231UL
-#define SCREEN_CFG_VERSION          1U
-#define SCREEN_CFG_WORDS            11U
-#define SCREEN_CFG_CRC_BYTES        40U     /* word0~word9 */
+#define SCREEN_CFG_VERSION          2U
+#define SCREEN_CFG_WORDS            19U
+#define SCREEN_CFG_CRC_BYTES        72U     /* word0~word17 */
 
 
 static uint8_t  s_bValid;
-static uint16_t s_au16Saved[SCREEN_CFG_COUNT];
+static uint32_t s_au32Saved[SCREEN_CFG_COUNT];
 
 
 /*------------------------------------------------------------------------------
@@ -43,7 +43,7 @@ void ScreenConfigInit(void)
     s_bValid = 0U;
     for (u16I = 0U; u16I < SCREEN_CFG_COUNT; u16I++)
     {
-        s_au16Saved[u16I] = 0U;
+        s_au32Saved[u16I] = 0U;
     }
 
     u32Word0 = *(volatile uint32_t *)SCREEN_CFG_FLASH_ADDR;
@@ -64,7 +64,7 @@ void ScreenConfigInit(void)
 
     u16Crc = ScreenProtocolCrc16((const uint8_t *)SCREEN_CFG_FLASH_ADDR,
                                  SCREEN_CFG_CRC_BYTES);
-    u32CrcWord = *(volatile uint32_t *)(SCREEN_CFG_FLASH_ADDR + 40U);
+    u32CrcWord = *(volatile uint32_t *)(SCREEN_CFG_FLASH_ADDR + 72U);
     if ((u32CrcWord & 0xFFFFU) != (uint32_t)u16Crc)
     {
         return;
@@ -74,11 +74,9 @@ void ScreenConfigInit(void)
         return;
     }
 
-    for (u16I = 0U; u16I < SCREEN_CFG_COUNT; u16I += 2U)
+    for (u16I = 0U; u16I < SCREEN_CFG_COUNT; u16I++)
     {
-        uint32_t u32Pack = *(volatile uint32_t *)(SCREEN_CFG_FLASH_ADDR + 8U + (uint32_t)u16I * 2U);
-        s_au16Saved[u16I]        = (uint16_t)(u32Pack & 0xFFFFU);
-        s_au16Saved[u16I + 1U]   = (uint16_t)((u32Pack >> 16) & 0xFFFFU);
+        s_au32Saved[u16I] = *(volatile uint32_t *)(SCREEN_CFG_FLASH_ADDR + 8U + (uint32_t)u16I * 4U);
     }
 
     s_bValid = 1U;
@@ -91,16 +89,16 @@ uint8_t ScreenConfigIsValid(void)
 }
 
 
-const uint16_t *ScreenConfigGetSaved(void)
+const uint32_t *ScreenConfigGetSaved(void)
 {
-    return s_au16Saved;
+    return s_au32Saved;
 }
 
 
 /*------------------------------------------------------------------------------
  *  与已保存值比较；仅不同时才擦写
  *----------------------------------------------------------------------------*/
-uint8_t ScreenConfigSaveIfChanged(const uint16_t *pCfg)
+uint8_t ScreenConfigSaveIfChanged(const uint32_t *pCfg)
 {
     uint32_t au32Buf[SCREEN_CFG_WORDS];
     FLASH_EraseInitTypeDef erase;
@@ -122,14 +120,14 @@ uint8_t ScreenConfigSaveIfChanged(const uint16_t *pCfg)
     {
         for (u16I = 0U; u16I < SCREEN_CFG_COUNT; u16I++)
         {
-            if (s_au16Saved[u16I] != pCfg[u16I])
+            if (s_au32Saved[u16I] != pCfg[u16I])
             {
                 bSame = 0U;
                 break;
             }
         }
     }
-    if (bSame)
+    if (bSame != 0U)
     {
         return 1U;
     }
@@ -137,13 +135,12 @@ uint8_t ScreenConfigSaveIfChanged(const uint16_t *pCfg)
     /* ---- 2. 组包 ---- */
     au32Buf[0] = SCREEN_CFG_MAGIC;
     au32Buf[1] = ((uint32_t)SCREEN_CFG_VERSION << 16) | (uint32_t)SCREEN_CFG_COUNT;
-    for (u16I = 0U; u16I < SCREEN_CFG_COUNT; u16I += 2U)
+    for (u16I = 0U; u16I < SCREEN_CFG_COUNT; u16I++)
     {
-        au32Buf[2U + (u16I >> 1)] = (uint32_t)pCfg[u16I]
-                                  | ((uint32_t)pCfg[u16I + 1U] << 16);
+        au32Buf[2U + u16I] = pCfg[u16I];
     }
     u16Crc = ScreenProtocolCrc16((const uint8_t *)au32Buf, SCREEN_CFG_CRC_BYTES);
-    au32Buf[10] = (uint32_t)u16Crc | ((uint32_t)(uint16_t)(~u16Crc) << 16);
+    au32Buf[18] = (uint32_t)u16Crc | ((uint32_t)(uint16_t)(~u16Crc) << 16);
 
     /* ---- 3. 擦除扇区 5 + 写入 ---- */
     bOk = 1U;
@@ -177,7 +174,7 @@ uint8_t ScreenConfigSaveIfChanged(const uint16_t *pCfg)
     }
     HAL_FLASH_Lock();
 
-    if (!bOk)
+    if (bOk == 0U)
     {
         return 0U;
     }
@@ -193,7 +190,7 @@ uint8_t ScreenConfigSaveIfChanged(const uint16_t *pCfg)
 
     for (u16I = 0U; u16I < SCREEN_CFG_COUNT; u16I++)
     {
-        s_au16Saved[u16I] = pCfg[u16I];
+        s_au32Saved[u16I] = pCfg[u16I];
     }
     s_bValid = 1U;
 
